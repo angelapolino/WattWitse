@@ -1,0 +1,4 @@
+-keep class com.wattwise.app.data.local.entity.** { *; }
+-keep class com.wattwise.app.domain.model.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**
