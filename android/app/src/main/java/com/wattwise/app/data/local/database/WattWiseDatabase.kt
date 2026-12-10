@@ -25,6 +25,9 @@ import com.wattwise.app.data.local.entity.RateHistoryEntity
 import com.wattwise.app.data.local.entity.RoomEntity
 import com.wattwise.app.data.local.entity.TenantEntity
 
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+
 @Database(
     entities = [
         OwnerEntity::class,
@@ -39,7 +42,7 @@ import com.wattwise.app.data.local.entity.TenantEntity
         ChatSessionEntity::class,
         ChatMessageEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 @TypeConverters(WattWiseConverters::class)
@@ -57,13 +60,24 @@ abstract class WattWiseDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: WattWiseDatabase? = null
 
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE tenants ADD COLUMN houseId INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE rate_history ADD COLUMN ownerId INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE chat_sessions ADD COLUMN ownerId INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+
         fun getInstance(context: Context): WattWiseDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     WattWiseDatabase::class.java,
                     "wattwise_local.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

@@ -174,8 +174,14 @@ fun WattWiseAppNavHost(
                 composable(Routes.WELCOME) {
                     WelcomeScreen(
                         hasExistingOwner = authState.hasExistingOwner,
-                        onGetStarted = { navController.navigate(Routes.OWNER_SETUP) },
-                        onGoToLogin = { navController.navigate(Routes.LOGIN) }
+                        onGetStarted = {
+                            sessionVm.clearError()
+                            navController.navigate(Routes.OWNER_SETUP)
+                        },
+                        onGoToLogin = {
+                            sessionVm.clearError()
+                            navController.navigate(Routes.LOGIN)
+                        }
                     )
                 }
 
@@ -205,7 +211,10 @@ fun WattWiseAppNavHost(
                                 }
                             }
                         },
-                        onGoToSetup = { navController.navigate(Routes.OWNER_SETUP) }
+                        onGoToSetup = {
+                            sessionVm.clearError()
+                            navController.navigate(Routes.OWNER_SETUP)
+                        }
                     )
                 }
 
@@ -424,7 +433,9 @@ fun WattWiseAppNavHost(
                     BillingHistoryScreen(
                         bills = bills,
                         onBack = null,
-                        onOpenBillDetails = { id -> navController.navigate(Routes.billDetails(id)) }
+                        onOpenBillDetails = { id -> navController.navigate(Routes.billDetails(id)) },
+                        onDeleteBill = { id -> managementVm.deleteBillHistory(id) },
+                        onClearAllHistory = { managementVm.clearAllBillingHistory() }
                     )
                 }
 
@@ -442,7 +453,12 @@ fun WattWiseAppNavHost(
                         onBack = { navController.popBackStack() },
                         onRecordPayment = { id -> navController.navigate(Routes.paymentRecording(id)) },
                         onOpenPaymentHistory = { id -> navController.navigate(Routes.paymentHistory(id)) },
-                        onOpenReceiptPreview = { id -> navController.navigate(Routes.receiptPreview(id)) }
+                        onOpenReceiptPreview = { id -> navController.navigate(Routes.receiptPreview(id)) },
+                        onDeleteBill = { id ->
+                            managementVm.deleteBillHistory(id) {
+                                navController.popBackStack()
+                            }
+                        }
                     )
                 }
 
@@ -474,7 +490,8 @@ fun WattWiseAppNavHost(
                         bill = bill,
                         payments = payments,
                         onBack = { navController.popBackStack() },
-                        onRecordPayment = { id -> navController.navigate(Routes.paymentRecording(id)) }
+                        onRecordPayment = { id -> navController.navigate(Routes.paymentRecording(id)) },
+                        onDeletePayment = { pid -> managementVm.deletePaymentTransaction(pid) }
                     )
                 }
 

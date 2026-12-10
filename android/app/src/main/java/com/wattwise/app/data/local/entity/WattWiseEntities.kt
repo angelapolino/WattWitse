@@ -1,5 +1,6 @@
 package com.wattwise.app.data.local.entity
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -86,6 +87,7 @@ data class RoomEntity(
 )
 data class TenantEntity(
     @PrimaryKey(autoGenerate = true) val tenantId: Long = 0,
+    @ColumnInfo(defaultValue = "1") val houseId: Long = 1L,
     val roomId: Long? = null,
     val fullName: String,
     val contactNumber: String,
@@ -206,6 +208,7 @@ data class AppSettingsEntity(
 @Entity(tableName = "rate_history")
 data class RateHistoryEntity(
     @PrimaryKey(autoGenerate = true) val historyId: Long = 0,
+    @ColumnInfo(defaultValue = "1") val ownerId: Long = 1L,
     val ratePerKwh: String,
     val defaultAdditionalCharges: String,
     val defaultDiscounts: String,
@@ -216,6 +219,7 @@ data class RateHistoryEntity(
 @Entity(tableName = "chat_sessions")
 data class ChatSessionEntity(
     @PrimaryKey(autoGenerate = true) val sessionId: Long = 0,
+    @ColumnInfo(defaultValue = "1") val ownerId: Long = 1L,
     val title: String = "WattWise Assistant",
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()

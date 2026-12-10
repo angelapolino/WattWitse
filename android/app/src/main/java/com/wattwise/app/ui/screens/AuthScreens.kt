@@ -1,5 +1,6 @@
 package com.wattwise.app.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +27,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -151,6 +153,23 @@ fun WelcomeScreen(
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
                         contentDescription = null
+                    )
+                }
+                OutlinedButton(
+                    onClick = onGetStarted,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp),
+                    shape = CircleShape,
+                    border = BorderStroke(1.5.dp, CrispWhite.copy(alpha = 0.75f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = CrispWhite
+                    ),
+                    contentPadding = PaddingValues(horizontal = 24.dp)
+                ) {
+                    Text(
+                        text = "Create New Owner Account",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
                     )
                 }
             } else {
@@ -407,13 +426,11 @@ fun LoginScreen(
                 )
             }
 
-            if (!authState.hasExistingOwner) {
-                TextButton(
-                    onClick = onGoToSetup,
-                    modifier = Modifier.align(Alignment.CenterHorizontally)
-                ) {
-                    Text("Create an Owner Account", color = BrandMaroon)
-                }
+            TextButton(
+                onClick = onGoToSetup,
+                modifier = Modifier.align(Alignment.CenterHorizontally)
+            ) {
+                Text("Create New Owner Account", color = BrandMaroon)
             }
         }
     }

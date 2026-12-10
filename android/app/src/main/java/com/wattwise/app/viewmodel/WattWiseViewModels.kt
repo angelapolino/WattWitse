@@ -349,6 +349,44 @@ class ManagementViewModel(application: Application) : AndroidViewModel(applicati
                 .onFailure { onResult(false, it.message ?: "Payment failed.") }
         }
     }
+
+    fun deleteBillHistory(billId: Long, onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            repo.deleteBillHistory(billId)
+                .onSuccess { msg ->
+                    _statusMessage.value = msg
+                    onDone()
+                }
+                .onFailure {
+                    _statusMessage.value = it.message ?: "Unable to delete bill."
+                }
+        }
+    }
+
+    fun clearAllBillingHistory(onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            repo.clearAllBillingHistory()
+                .onSuccess { msg ->
+                    _statusMessage.value = msg
+                    onDone()
+                }
+                .onFailure {
+                    _statusMessage.value = it.message ?: "Unable to clear history."
+                }
+        }
+    }
+
+    fun deletePaymentTransaction(paymentId: Long) {
+        viewModelScope.launch {
+            repo.deletePaymentTransaction(paymentId)
+                .onSuccess { msg ->
+                    _statusMessage.value = msg
+                }
+                .onFailure {
+                    _statusMessage.value = it.message ?: "Unable to delete payment."
+                }
+        }
+    }
 }
 
 data class ReadingFlowState(
@@ -627,8 +665,10 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
 
     init {
         viewModelScope.launch {
-            _sessionId.value = repo.getOrCreateDefaultChatSession()
-            refreshConnectivity()
+            repo.loggedInOwnerId.collect {
+                _sessionId.value = repo.getOrCreateDefaultChatSession()
+                refreshConnectivity()
+            }
         }
     }
 

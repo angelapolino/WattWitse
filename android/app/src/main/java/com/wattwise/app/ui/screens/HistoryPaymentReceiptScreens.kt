@@ -20,17 +20,23 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Payments
 import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -78,10 +84,15 @@ import java.util.Locale
 fun BillingHistoryScreen(
     bills: List<BillEntity>,
     onBack: (() -> Unit)? = null,
-    onOpenBillDetails: (Long) -> Unit
+    onOpenBillDetails: (Long) -> Unit,
+    onDeleteBill: (Long) -> Unit,
+    onClearAllHistory: () -> Unit
 ) {
     var selectedStatus by remember { mutableStateOf<BillStatus?>(null) }
     var selectedPeriod by remember { mutableStateOf("All Periods") }
+    var billPendingDelete by remember { mutableStateOf<BillEntity?>(null) }
+    var showClearAllDialog by remember { mutableStateOf(false) }
+
     val periods = remember(bills) {
         listOf("All Periods") + bills.map { it.billingPeriod }.distinct()
     }
@@ -93,6 +104,45 @@ fun BillingHistoryScreen(
         }
     }
 
+    billPendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { billPendingDelete = null },
+            title = { Text("Delete Bill History?") },
+            text = {
+                Text("This will permanently remove the bill for ${target.roomNameSnapshot} (${target.billingPeriod}) and its linked payment records.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val id = target.billId
+                    billPendingDelete = null
+                    onDeleteBill(id)
+                }) { Text("Delete", color = BrandMaroon) }
+            },
+            dismissButton = {
+                TextButton(onClick = { billPendingDelete = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showClearAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearAllDialog = false },
+            title = { Text("Clear All Billing History?") },
+            text = {
+                Text("This will delete all recorded bills, payment transactions, and meter reading logs for this boarding house.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showClearAllDialog = false
+                    onClearAllHistory()
+                }) { Text("Clear All", color = BrandMaroon) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearAllDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -101,7 +151,18 @@ fun BillingHistoryScreen(
         WattWiseSubTopBar(
             title = "Billing History",
             subtitle = "${filtered.size} bill(s) shown",
-            onBack = onBack
+            onBack = onBack,
+            actions = {
+                if (bills.isNotEmpty()) {
+                    IconButton(onClick = { showClearAllDialog = true }) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteSweep,
+                            contentDescription = "Clear All Billing History",
+                            tint = BrandMaroon
+                        )
+                    }
+                }
+            }
         )
 
         Column(
@@ -178,7 +239,16 @@ fun BillingHistoryScreen(
                                     color = MutedTaupe
                                 )
                             }
-                            BillStatusBadge(bill.status)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                BillStatusBadge(bill.status)
+                                IconButton(onClick = { billPendingDelete = bill }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Delete Bill",
+                                        tint = BrandMaroon
+                                    )
+                                }
+                            }
                         }
 
                         Spacer(modifier = Modifier.height(8.dp))
@@ -218,8 +288,30 @@ fun BillDetailsScreen(
     onBack: () -> Unit,
     onRecordPayment: (Long) -> Unit,
     onOpenPaymentHistory: (Long) -> Unit,
-    onOpenReceiptPreview: (Long) -> Unit
+    onOpenReceiptPreview: (Long) -> Unit,
+    onDeleteBill: (Long) -> Unit
 ) {
+    var showDeleteDialog by remember { mutableStateOf(false) }
+
+    if (showDeleteDialog && bill != null) {
+        AlertDialog(
+            onDismissRequest = { showDeleteDialog = false },
+            title = { Text("Delete This Bill?") },
+            text = {
+                Text("Deleting this bill for ${bill.roomNameSnapshot} (${bill.billingPeriod}) also removes its payment history.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteDialog = false
+                    onDeleteBill(bill.billId)
+                }) { Text("Delete", color = BrandMaroon) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -228,7 +320,18 @@ fun BillDetailsScreen(
         WattWiseSubTopBar(
             title = "Bill Details",
             subtitle = bill?.let { "${it.roomNameSnapshot} • ${it.billingPeriod}" },
-            onBack = onBack
+            onBack = onBack,
+            actions = {
+                if (bill != null) {
+                    IconButton(onClick = { showDeleteDialog = true }) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Delete Bill",
+                            tint = BrandMaroon
+                        )
+                    }
+                }
+            }
         )
 
         if (bill == null) {
@@ -429,8 +532,31 @@ fun PaymentHistoryScreen(
     bill: BillEntity?,
     payments: List<PaymentEntity>,
     onBack: () -> Unit,
-    onRecordPayment: (Long) -> Unit
+    onRecordPayment: (Long) -> Unit,
+    onDeletePayment: (Long) -> Unit
 ) {
+    var paymentPendingDelete by remember { mutableStateOf<PaymentEntity?>(null) }
+
+    paymentPendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { paymentPendingDelete = null },
+            title = { Text("Delete Payment Record?") },
+            text = {
+                Text("Removing this payment of ${CalculateBillUseCase.formatPeso(target.amountPaid)} will recalculate the bill's remaining balance.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val id = target.paymentId
+                    paymentPendingDelete = null
+                    onDeletePayment(id)
+                }) { Text("Delete", color = BrandMaroon) }
+            },
+            dismissButton = {
+                TextButton(onClick = { paymentPendingDelete = null }) { Text("Cancel") }
+            }
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -464,7 +590,7 @@ fun PaymentHistoryScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = "Transaction #${payments.size - idx}",
                                     style = MaterialTheme.typography.titleMedium,
@@ -472,11 +598,20 @@ fun PaymentHistoryScreen(
                                 )
                                 Text(p.paymentDate, style = MaterialTheme.typography.bodyMedium, color = MutedTaupe)
                             }
-                            Text(
-                                text = CalculateBillUseCase.formatPeso(p.amountPaid),
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                color = PaidGreenText
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = CalculateBillUseCase.formatPeso(p.amountPaid),
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = PaidGreenText
+                                )
+                                IconButton(onClick = { paymentPendingDelete = p }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Delete Payment",
+                                        tint = BrandMaroon
+                                    )
+                                }
+                            }
                         }
                         if (p.notes.isNotBlank()) {
                             Spacer(modifier = Modifier.height(6.dp))

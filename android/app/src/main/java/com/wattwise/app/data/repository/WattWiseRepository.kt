@@ -23,11 +23,16 @@ import com.wattwise.app.domain.model.TenantAccountStatus
 import com.wattwise.app.domain.usecase.BillCalculationInput
 import com.wattwise.app.domain.usecase.CalculateBillUseCase
 import com.wattwise.app.domain.usecase.PasswordHasher
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import java.math.BigDecimal
 import java.math.RoundingMode
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class WattWiseRepository(
     private val db: WattWiseDatabase,
     private val sessionDataStore: SessionDataStore
@@ -43,35 +48,69 @@ class WattWiseRepository(
     private val calculateBillUseCase = CalculateBillUseCase()
 
     val isLoggedIn: Flow<Boolean> = sessionDataStore.isLoggedIn
+    val loggedInOwnerId: Flow<Long?> = sessionDataStore.loggedInOwnerId
     val hasCompletedOnboarding: Flow<Boolean> = sessionDataStore.hasCompletedOnboarding
 
-    fun observeOwner(): Flow<OwnerEntity?> = ownerDao.observeOwner()
-    fun observeBoardingHouse(): Flow<BoardingHouseEntity?> = ownerDao.observeBoardingHouse()
-    fun observeActiveRooms(): Flow<List<RoomEntity>> = roomDao.observeActiveRooms()
-    fun observeAllRooms(): Flow<List<RoomEntity>> = roomDao.observeAllRoomsIncludingArchived()
+    private suspend fun requireActiveOwnerId(): Long {
+        return sessionDataStore.loggedInOwnerId.first()
+            ?: ownerDao.getAnyOwner()?.ownerId
+            ?: 1L
+    }
+
+    private suspend fun requireActiveHouseId(): Long {
+        val ownerId = requireActiveOwnerId()
+        return ownerDao.getBoardingHouseByOwner(ownerId)?.houseId ?: 1L
+    }
+
+    fun observeOwner(): Flow<OwnerEntity?> = loggedInOwnerId.flatMapLatest { id ->
+        if (id == null) flowOf(null) else ownerDao.observeOwnerById(id)
+    }
+
+    fun observeBoardingHouse(): Flow<BoardingHouseEntity?> = loggedInOwnerId.flatMapLatest { id ->
+        if (id == null) flowOf(null) else ownerDao.observeBoardingHouseByOwner(id)
+    }
+
+    fun observeActiveRooms(): Flow<List<RoomEntity>> = observeBoardingHouse().flatMapLatest { house ->
+        if (house == null) flowOf(emptyList()) else roomDao.observeActiveRoomsForHouse(house.houseId)
+    }
+
     fun observeRoomById(roomId: Long): Flow<RoomEntity?> = roomDao.observeRoomById(roomId)
 
-    fun observeAllTenants(): Flow<List<TenantEntity>> = tenantDao.observeAllTenants()
+    fun observeAllTenants(): Flow<List<TenantEntity>> = observeBoardingHouse().flatMapLatest { house ->
+        if (house == null) flowOf(emptyList()) else tenantDao.observeTenantsForHouse(house.houseId)
+    }
+
     fun observeTenantById(tenantId: Long): Flow<TenantEntity?> = tenantDao.observeTenantById(tenantId)
     fun observeActiveTenantForRoom(roomId: Long): Flow<TenantEntity?> = tenantDao.observeActiveTenantForRoom(roomId)
 
     fun observeReadingsForRoom(roomId: Long): Flow<List<MeterReadingEntity>> = readingDao.observeReadingsForRoom(roomId)
-    fun observeAllReadings(): Flow<List<MeterReadingEntity>> = readingDao.observeAllReadings()
+    fun observeAllReadings(): Flow<List<MeterReadingEntity>> = observeBoardingHouse().flatMapLatest { house ->
+        if (house == null) flowOf(emptyList()) else readingDao.observeReadingsForHouse(house.houseId)
+    }
 
-    fun observeAllBills(): Flow<List<BillEntity>> = billDao.observeAllBills()
+    fun observeAllBills(): Flow<List<BillEntity>> = observeBoardingHouse().flatMapLatest { house ->
+        if (house == null) flowOf(emptyList()) else billDao.observeBillsForHouse(house.houseId)
+    }
+
     fun observeBillsForRoom(roomId: Long): Flow<List<BillEntity>> = billDao.observeBillsForRoom(roomId)
     fun observeBillsForTenant(tenantId: Long): Flow<List<BillEntity>> = billDao.observeBillsForTenant(tenantId)
     fun observeBillById(billId: Long): Flow<BillEntity?> = billDao.observeBillById(billId)
 
     fun observePaymentsForBill(billId: Long): Flow<List<PaymentEntity>> = paymentDao.observePaymentsForBill(billId)
-    fun observeAllPayments(): Flow<List<PaymentEntity>> = paymentDao.observeAllPayments()
-
-    fun observeSettings(): Flow<AppSettingsEntity> = settingsDao.observeSettings().map {
-        it ?: AppSettingsEntity()
+    fun observeAllPayments(): Flow<List<PaymentEntity>> = observeBoardingHouse().flatMapLatest { house ->
+        if (house == null) flowOf(emptyList()) else paymentDao.observePaymentsForHouse(house.houseId)
     }
-    fun observeRateHistory(): Flow<List<RateHistoryEntity>> = settingsDao.observeRateHistory()
 
-    suspend fun hasOwnerAccount(): Boolean = ownerDao.getOwner() != null
+    fun observeSettings(): Flow<AppSettingsEntity> = loggedInOwnerId.flatMapLatest { ownerId ->
+        val settingsKey = (ownerId ?: 1L).toInt()
+        settingsDao.observeSettings(settingsKey).map { it ?: AppSettingsEntity(settingsId = settingsKey) }
+    }
+
+    fun observeRateHistory(): Flow<List<RateHistoryEntity>> = loggedInOwnerId.flatMapLatest { ownerId ->
+        if (ownerId == null) flowOf(emptyList()) else settingsDao.observeRateHistory(ownerId)
+    }
+
+    suspend fun hasOwnerAccount(): Boolean = ownerDao.countOwners() > 0
 
     suspend fun setupOwnerAccount(
         fullName: String,
@@ -89,6 +128,11 @@ class WattWiseRepository(
             ?: throw IllegalArgumentException("Invalid electricity rate.")
         require(rate > BigDecimal.ZERO) { "Electricity rate must be greater than zero." }
 
+        val cleanIdentifier = identifier.trim()
+        if (ownerDao.findByIdentifier(cleanIdentifier) != null) {
+            throw IllegalArgumentException("An owner account with '$cleanIdentifier' already exists. Please sign in or use a different username/email.")
+        }
+
         val salt = PasswordHasher.generateSalt()
         val hash = PasswordHasher.hashPassword(password, salt)
 
@@ -96,7 +140,7 @@ class WattWiseRepository(
             val id = ownerDao.insertOwner(
                 OwnerEntity(
                     fullName = fullName.trim(),
-                    emailOrUsername = identifier.trim(),
+                    emailOrUsername = cleanIdentifier,
                     passwordHash = hash,
                     passwordSalt = salt
                 )
@@ -111,12 +155,13 @@ class WattWiseRepository(
             val rateFormatted = rate.setScale(2, RoundingMode.HALF_UP).toPlainString()
             settingsDao.upsertSettings(
                 AppSettingsEntity(
-                    settingsId = 1,
+                    settingsId = id.toInt(),
                     currentRatePerKwh = rateFormatted
                 )
             )
             settingsDao.insertRateHistory(
                 RateHistoryEntity(
+                    ownerId = id,
                     ratePerKwh = rateFormatted,
                     defaultAdditionalCharges = "0.00",
                     defaultDiscounts = "0.00",
@@ -130,9 +175,10 @@ class WattWiseRepository(
     }
 
     suspend fun login(identifier: String, password: String): Result<OwnerEntity> = runCatching {
-        val owner = ownerDao.findByIdentifier(identifier.trim())
-            ?: ownerDao.getOwner()?.takeIf { identifier.isBlank() }
-            ?: throw IllegalArgumentException("Account not found.")
+        val cleanId = identifier.trim()
+        require(cleanId.isNotBlank()) { "Please enter your username or email." }
+        val owner = ownerDao.findByIdentifier(cleanId)
+            ?: throw IllegalArgumentException("Account '$cleanId' not found.")
         if (!PasswordHasher.verify(password, owner.passwordHash, owner.passwordSalt)) {
             throw IllegalArgumentException("Incorrect password or PIN.")
         }
@@ -145,10 +191,11 @@ class WattWiseRepository(
     }
 
     suspend fun updateOwnerAndHouse(fullName: String, houseName: String, address: String, contact: String): Result<Unit> = runCatching {
+        val ownerId = requireActiveOwnerId()
         db.withTransaction {
-            val owner = ownerDao.getOwner() ?: error("Owner not found.")
+            val owner = ownerDao.getOwnerById(ownerId) ?: error("Owner not found.")
             ownerDao.updateOwner(owner.copy(fullName = fullName.trim()))
-            val house = ownerDao.getBoardingHouse()
+            val house = ownerDao.getBoardingHouseByOwner(ownerId)
             if (house != null) {
                 ownerDao.updateBoardingHouse(
                     house.copy(
@@ -163,7 +210,7 @@ class WattWiseRepository(
 
     suspend fun saveRoom(room: RoomEntity): Result<Long> = runCatching {
         require(room.roomNumberOrName.isNotBlank()) { "Room number or name is required." }
-        val houseId = ownerDao.getBoardingHouse()?.houseId ?: 1L
+        val houseId = requireActiveHouseId()
         val target = room.copy(houseId = houseId)
         if (target.roomId == 0L) {
             roomDao.insertRoom(target)
@@ -173,10 +220,6 @@ class WattWiseRepository(
         }
     }
 
-    /**
-     * Preserves historical billing/reading data: archives room if history exists,
-     * otherwise permanently deletes if unused.
-     */
     suspend fun deleteOrArchiveRoom(roomId: Long): Result<String> = runCatching {
         val billsCount = roomDao.countBillsForRoom(roomId)
         val readingsCount = roomDao.countReadingsForRoom(roomId)
@@ -191,15 +234,17 @@ class WattWiseRepository(
 
     suspend fun saveTenant(tenant: TenantEntity): Result<Long> = runCatching {
         require(tenant.fullName.isNotBlank()) { "Tenant full name is required." }
+        val houseId = requireActiveHouseId()
+        val target = tenant.copy(houseId = houseId)
         db.withTransaction {
-            val id = if (tenant.tenantId == 0L) {
-                tenantDao.insertTenant(tenant)
+            val id = if (target.tenantId == 0L) {
+                tenantDao.insertTenant(target)
             } else {
-                tenantDao.updateTenant(tenant)
-                tenant.tenantId
+                tenantDao.updateTenant(target)
+                target.tenantId
             }
-            if (tenant.roomId != null && tenant.accountStatus == TenantAccountStatus.ACTIVE) {
-                roomDao.getRoomById(tenant.roomId)?.let { room ->
+            if (target.roomId != null && target.accountStatus == TenantAccountStatus.ACTIVE) {
+                roomDao.getRoomById(target.roomId)?.let { room ->
                     if (room.occupancyStatus != OccupancyStatus.OCCUPIED) {
                         roomDao.updateRoom(room.copy(occupancyStatus = OccupancyStatus.OCCUPIED))
                     }
@@ -227,18 +272,13 @@ class WattWiseRepository(
         return roomDao.getRoomById(roomId)?.initialReadingKwh ?: 0.0
     }
 
-    suspend fun hasDuplicatePeriod(roomId: Long, billingPeriod: String): Boolean {
-        return billDao.countBillsForRoomAndPeriod(roomId, billingPeriod.trim()) > 0
-    }
-
     suspend fun previewSharedCounts(room: RoomEntity): Pair<Int, Int> {
         if (room.billingArrangement != BillingArrangement.SHARED || room.sharedMeterGroup.isBlank()) {
             val activeTenants = tenantDao.getActiveTenantsForRoom(room.roomId).size.coerceAtLeast(1)
             return 1 to activeTenants
         }
-        val groupRooms = roomDao.getRoomsBySharedMeterGroup(room.sharedMeterGroup)
+        val groupRooms = roomDao.getRoomsBySharedMeterGroup(room.houseId, room.sharedMeterGroup)
             .ifEmpty { listOf(room) }
-        val roomTenants = tenantDao.getActiveTenantsForRoom(room.roomId).size.coerceAtLeast(1)
         val totalTenants = groupRooms.sumOf {
             tenantDao.getActiveTenantsForRoom(it.roomId).size.coerceAtLeast(1)
         }.coerceAtLeast(1)
@@ -332,6 +372,28 @@ class WattWiseRepository(
         }
     }
 
+    suspend fun deleteBillHistory(billId: Long): Result<String> = runCatching {
+        db.withTransaction {
+            val bill = billDao.getBillById(billId) ?: throw IllegalArgumentException("Bill not found.")
+            paymentDao.deletePaymentsForBill(billId)
+            billDao.deleteBillById(billId)
+            if (billDao.countBillsUsingReading(bill.readingId) == 0) {
+                readingDao.deleteReadingById(bill.readingId)
+            }
+            "Bill for ${bill.roomNameSnapshot} (${bill.billingPeriod}) deleted from history."
+        }
+    }
+
+    suspend fun clearAllBillingHistory(): Result<String> = runCatching {
+        val houseId = requireActiveHouseId()
+        db.withTransaction {
+            paymentDao.deletePaymentsForHouse(houseId)
+            billDao.deleteBillsForHouse(houseId)
+            readingDao.deleteReadingsForHouse(houseId)
+            "All billing and payment history cleared."
+        }
+    }
+
     suspend fun recordPayment(
         billId: Long,
         amount: BigDecimal,
@@ -380,9 +442,36 @@ class WattWiseRepository(
         }
     }
 
-    /**
-     * Updating rates only affects future calculations. Existing bills preserve their stored appliedRatePerKwh.
-     */
+    suspend fun deletePaymentTransaction(paymentId: Long): Result<String> = runCatching {
+        db.withTransaction {
+            val payment = paymentDao.getPaymentById(paymentId)
+                ?: throw IllegalArgumentException("Payment record not found.")
+            val bill = billDao.getBillById(payment.billId)
+                ?: throw IllegalArgumentException("Associated bill not found.")
+
+            paymentDao.deletePaymentById(paymentId)
+
+            val remainingPayments = paymentDao.getPaymentsForBill(bill.billId)
+            val newPaidTotal = remainingPayments.fold(BigDecimal.ZERO) { acc, item ->
+                acc.add(item.amountPaid.toBigDecimalOrNull() ?: BigDecimal.ZERO)
+            }.setScale(2, RoundingMode.HALF_UP)
+
+            val totalBill = bill.totalBillAmount.toBigDecimal()
+            val newStatus = when {
+                newPaidTotal >= totalBill -> BillStatus.PAID
+                newPaidTotal > BigDecimal.ZERO -> BillStatus.PARTIALLY_PAID
+                else -> BillStatus.UNPAID
+            }
+            billDao.updateBill(
+                bill.copy(
+                    totalPaidAmount = newPaidTotal.toPlainString(),
+                    status = newStatus
+                )
+            )
+            "Payment record deleted."
+        }
+    }
+
     suspend fun updateElectricityRates(
         ratePerKwh: BigDecimal,
         defaultCharges: BigDecimal,
@@ -393,6 +482,7 @@ class WattWiseRepository(
         require(defaultCharges >= BigDecimal.ZERO && defaultDiscounts >= BigDecimal.ZERO) {
             "Charges and discounts cannot be negative."
         }
+        val ownerId = requireActiveOwnerId()
         val rateStr = ratePerKwh.setScale(2, RoundingMode.HALF_UP).toPlainString()
         val chargesStr = defaultCharges.setScale(2, RoundingMode.HALF_UP).toPlainString()
         val discountStr = defaultDiscounts.setScale(2, RoundingMode.HALF_UP).toPlainString()
@@ -400,7 +490,7 @@ class WattWiseRepository(
         db.withTransaction {
             settingsDao.upsertSettings(
                 AppSettingsEntity(
-                    settingsId = 1,
+                    settingsId = ownerId.toInt(),
                     currentRatePerKwh = rateStr,
                     defaultAdditionalCharges = chargesStr,
                     defaultDiscounts = discountStr,
@@ -409,6 +499,7 @@ class WattWiseRepository(
             )
             settingsDao.insertRateHistory(
                 RateHistoryEntity(
+                    ownerId = ownerId,
                     ratePerKwh = rateStr,
                     defaultAdditionalCharges = chargesStr,
                     defaultDiscounts = discountStr,
@@ -419,9 +510,10 @@ class WattWiseRepository(
     }
 
     suspend fun getOrCreateDefaultChatSession(): Long {
-        val latest = chatDao.getLatestSession()
+        val ownerId = requireActiveOwnerId()
+        val latest = chatDao.getLatestSessionForOwner(ownerId)
         if (latest != null) return latest.sessionId
-        return chatDao.insertSession(ChatSessionEntity(title = "WattWise Assistant"))
+        return chatDao.insertSession(ChatSessionEntity(ownerId = ownerId, title = "WattWise Assistant"))
     }
 
     fun observeChatMessages(sessionId: Long): Flow<List<ChatMessageEntity>> =
@@ -447,10 +539,12 @@ class WattWiseRepository(
     }
 
     suspend fun buildSanitizedBillingContextSnapshot(): String {
-        val house = ownerDao.getBoardingHouse()
-        val settings = settingsDao.getSettings() ?: AppSettingsEntity()
-        val rooms = roomDao.getActiveRoomsSnapshot()
-        val recentBills = billDao.getRecentBillsSnapshot(15)
+        val ownerId = requireActiveOwnerId()
+        val house = ownerDao.getBoardingHouseByOwner(ownerId)
+        val houseId = house?.houseId ?: 1L
+        val settings = settingsDao.getSettings(ownerId.toInt()) ?: AppSettingsEntity(settingsId = ownerId.toInt())
+        val rooms = roomDao.getActiveRoomsSnapshotForHouse(houseId)
+        val recentBills = billDao.getRecentBillsSnapshotForHouse(houseId, 15)
         val sb = StringBuilder()
         sb.appendLine("Boarding House: ${house?.name ?: "Not configured"}")
         sb.appendLine("Current Configured Electricity Rate: ₱${settings.currentRatePerKwh}/kWh")
