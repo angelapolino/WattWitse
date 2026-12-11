@@ -456,7 +456,63 @@ class ReadingFlowViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    fun processCapturedImage(uri: Uri) {
+    fun selectRoomAndProcessGalleryUri(room: RoomEntity, uri: Uri) {
+        viewModelScope.launch {
+            val prev = repo.getLatestOrInitialReadingKwh(room.roomId)
+            val settings = repo.observeSettings().first()
+            val (sharedRooms, totalOccupants) = repo.previewSharedCounts(room)
+
+            _state.update {
+                it.copy(
+                    selectedRoom = room,
+                    meterType = room.meterType,
+                    captureMethod = CaptureMethod.OCR,
+                    previousReadingKwh = prev,
+                    currentReadingInput = "",
+                    isMeterRollover = false,
+                    capturedImageUri = uri,
+                    isOcrProcessing = true,
+                    ocrCandidates = emptyList(),
+                    ocrRawText = null,
+                    ocrError = null,
+                    rateInput = settings.currentRatePerKwh,
+                    additionalChargesInput = settings.defaultAdditionalCharges,
+                    discountsInput = settings.defaultDiscounts,
+                    notesInput = "",
+                    sharedRoomsCount = sharedRooms,
+                    totalSharedOccupantCount = totalOccupants,
+                    roomOccupantCount = 1,
+                    calculationPreview = null,
+                    validationError = null
+                )
+            }
+
+            app.ocrProcessor.extractMeterReading(uri, focusOnCenterGuide = false)
+                .onSuccess { res ->
+                    _state.update {
+                        it.copy(
+                            isOcrProcessing = false,
+                            ocrCandidates = res.allCandidates,
+                            ocrRawText = res.rawText,
+                            currentReadingInput = res.bestCandidate ?: "",
+                            ocrError = if (res.bestCandidate == null) {
+                                "No clear digits detected in the uploaded photo. Try a closer photo or enter manually."
+                            } else null
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _state.update {
+                        it.copy(
+                            isOcrProcessing = false,
+                            ocrError = err.message ?: "OCR failed on uploaded image. Please enter manually."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun processCapturedImage(uri: Uri, focusOnCenterGuide: Boolean = true) {
         viewModelScope.launch {
             _state.update {
                 it.copy(
@@ -466,7 +522,7 @@ class ReadingFlowViewModel(application: Application) : AndroidViewModel(applicat
                     captureMethod = CaptureMethod.OCR
                 )
             }
-            app.ocrProcessor.extractMeterReading(uri)
+            app.ocrProcessor.extractMeterReading(uri, focusOnCenterGuide = focusOnCenterGuide)
                 .onSuccess { res ->
                     _state.update {
                         it.copy(
@@ -475,7 +531,7 @@ class ReadingFlowViewModel(application: Application) : AndroidViewModel(applicat
                             ocrRawText = res.rawText,
                             currentReadingInput = res.bestCandidate ?: "",
                             ocrError = if (res.bestCandidate == null) {
-                                "No clear digits detected. Please retake the photo or enter the reading manually."
+                                "No clear digits detected. Try zooming in closer, turning on the flashlight, or entering manually."
                             } else null
                         )
                     }
@@ -489,6 +545,31 @@ class ReadingFlowViewModel(application: Application) : AndroidViewModel(applicat
                     }
                 }
         }
+    }
+
+    suspend fun analyzeLiveScannerFrame(bitmap: Bitmap) =
+        app.ocrProcessor.extractMeterReadingFromBitmap(
+            bitmap = bitmap,
+            focusOnCenterGuide = true,
+            liveMode = true
+        )
+
+    fun applyLiveDetectedReading(
+        reading: String,
+        candidates: List<String>,
+        rawText: String?
+    ) {
+        _state.update {
+            it.copy(
+                captureMethod = CaptureMethod.OCR,
+                currentReadingInput = reading,
+                ocrCandidates = candidates,
+                ocrRawText = rawText,
+                ocrError = null,
+                validationError = null
+            )
+        }
+        recomputePreview()
     }
 
     fun updateReadingDraft(

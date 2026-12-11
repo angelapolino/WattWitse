@@ -334,6 +334,10 @@ fun WattWiseAppNavHost(
                             readingVm.selectRoomAndMethod(room, CaptureMethod.OCR)
                             navController.navigate(Routes.CAMERA_SCANNER)
                         },
+                        onUploadGalleryPhoto = { room, uri ->
+                            readingVm.selectRoomAndProcessGalleryUri(room, uri)
+                            navController.navigate(Routes.CAMERA_SCANNER)
+                        },
                         onStartManualEntry = { room ->
                             readingVm.selectRoomAndMethod(room, CaptureMethod.MANUAL)
                             navController.navigate(Routes.MANUAL_READING)
@@ -355,6 +359,10 @@ fun WattWiseAppNavHost(
                             readingVm.selectRoomAndMethod(room, CaptureMethod.OCR)
                             navController.navigate(Routes.CAMERA_SCANNER)
                         },
+                        onUploadGalleryPhoto = { room, uri ->
+                            readingVm.selectRoomAndProcessGalleryUri(room, uri)
+                            navController.navigate(Routes.CAMERA_SCANNER)
+                        },
                         onStartManualEntry = { room ->
                             readingVm.selectRoomAndMethod(room, CaptureMethod.MANUAL)
                             navController.navigate(Routes.MANUAL_READING)
@@ -366,7 +374,14 @@ fun WattWiseAppNavHost(
                     CameraMeterScannerScreen(
                         flowState = readingFlowState,
                         onBack = { navController.popBackStack() },
-                        onImageCapturedForOcr = { uri -> readingVm.processCapturedImage(uri) },
+                        onImageCapturedForOcr = { uri, fromCamera ->
+                            readingVm.processCapturedImage(uri, focusOnCenterGuide = fromCamera)
+                        },
+                        onAnalyzeLiveFrame = { bitmap -> readingVm.analyzeLiveScannerFrame(bitmap) },
+                        onUseLiveReading = { reading, candidates, rawText ->
+                            readingVm.applyLiveDetectedReading(reading, candidates, rawText)
+                            navController.navigate(Routes.READING_CONFIRMATION)
+                        },
                         onProceedToConfirm = { navController.navigate(Routes.READING_CONFIRMATION) },
                         onSwitchToManual = { navController.navigate(Routes.MANUAL_READING) }
                     )

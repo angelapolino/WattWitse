@@ -2,21 +2,31 @@ package com.wattwise.app.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
+import android.view.Surface
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +38,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -62,17 +73,25 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -82,6 +101,7 @@ import com.wattwise.app.data.local.entity.RoomEntity
 import com.wattwise.app.domain.model.CaptureMethod
 import com.wattwise.app.domain.model.MeterType
 import com.wattwise.app.domain.usecase.CalculateBillUseCase
+import com.wattwise.app.scanner.OcrExtractionResult
 import com.wattwise.app.ui.components.EmptyStateCard
 import com.wattwise.app.ui.components.MaroonPrimaryPillButton
 import com.wattwise.app.ui.components.PillBadge
@@ -99,7 +119,16 @@ import com.wattwise.app.ui.theme.SoftBlushText
 import com.wattwise.app.ui.theme.SoftStone
 import com.wattwise.app.ui.theme.WarmAlabaster
 import com.wattwise.app.viewmodel.ReadingFlowState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
 
 @Composable
 fun MeterReadingMethodScreen(
@@ -108,10 +137,19 @@ fun MeterReadingMethodScreen(
     onBack: () -> Unit,
     onAddRoom: () -> Unit,
     onStartCameraScan: (RoomEntity) -> Unit,
+    onUploadGalleryPhoto: (RoomEntity, Uri) -> Unit,
     onStartManualEntry: (RoomEntity) -> Unit
 ) {
     var chosenRoom by remember(rooms, selectedRoomId) {
         mutableStateOf(rooms.firstOrNull { it.roomId == selectedRoomId } ?: rooms.firstOrNull())
+    }
+    val galleryPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        val room = chosenRoom
+        if (uri != null && room != null) {
+            onUploadGalleryPhoto(room, uri)
+        }
     }
 
     Column(
@@ -203,6 +241,17 @@ fun MeterReadingMethodScreen(
                             )
                             Spacer(modifier = Modifier.height(10.dp))
                             WhiteSecondaryPillButton(
+                                text = "Upload Meter Photo (Gallery OCR)",
+                                onClick = {
+                                    galleryPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                icon = Icons.Rounded.PhotoLibrary
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            WhiteSecondaryPillButton(
                                 text = "Enter Reading Manually",
                                 onClick = { onStartManualEntry(room) },
                                 modifier = Modifier.fillMaxWidth(),
@@ -240,12 +289,15 @@ fun MeterReadingMethodScreen(
 fun CameraMeterScannerScreen(
     flowState: ReadingFlowState,
     onBack: () -> Unit,
-    onImageCapturedForOcr: (Uri) -> Unit,
+    onImageCapturedForOcr: (Uri, Boolean) -> Unit,
+    onAnalyzeLiveFrame: suspend (Bitmap) -> Result<OcrExtractionResult>,
+    onUseLiveReading: (String, List<String>, String?) -> Unit,
     onProceedToConfirm: () -> Unit,
     onSwitchToManual: () -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val coroutineScope = rememberCoroutineScope()
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -260,11 +312,14 @@ fun CameraMeterScannerScreen(
         hasCameraPermission = granted
     }
 
+    var showPreviewControls by remember { mutableStateOf(false) }
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            onImageCapturedForOcr(uri)
+            showPreviewControls = false
+            onImageCapturedForOcr(uri, false)
         }
     }
 
@@ -278,11 +333,72 @@ fun CameraMeterScannerScreen(
     var hasFlashUnit by remember { mutableStateOf(false) }
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
-    var showPreviewControls by remember { mutableStateOf(false) }
+    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+    var zoomRatio by remember { mutableFloatStateOf(1f) }
+    var maxZoomRatio by remember { mutableFloatStateOf(1f) }
+    var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
+    var liveDetectedResult by remember { mutableStateOf<OcrExtractionResult?>(null) }
+    var capturedPreviewBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val isLiveAnalyzing = remember { AtomicBoolean(false) }
+    val lastLiveScanMs = remember { AtomicLong(0L) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            analysisExecutor.shutdown()
+        }
+    }
+
+    LaunchedEffect(focusTapOffset) {
+        if (focusTapOffset != null) {
+            delay(1100L)
+            focusTapOffset = null
+        }
+    }
 
     LaunchedEffect(flowState.capturedImageUri, flowState.isOcrProcessing) {
         if (flowState.capturedImageUri != null && !flowState.isOcrProcessing) {
             showPreviewControls = true
+        }
+    }
+
+    LaunchedEffect(flowState.capturedImageUri) {
+        val uri = flowState.capturedImageUri
+        capturedPreviewBitmap = if (uri == null) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val orientation = context.contentResolver.openInputStream(uri)?.use { stream ->
+                        ExifInterface(stream).getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION,
+                            ExifInterface.ORIENTATION_NORMAL
+                        )
+                    } ?: ExifInterface.ORIENTATION_NORMAL
+
+                    val raw = context.contentResolver.openInputStream(uri)?.use { stream ->
+                        val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+                        BitmapFactory.decodeStream(stream, null, opts)
+                    } ?: return@runCatching null
+
+                    val degrees = when (orientation) {
+                        ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                        ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                        ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                        else -> 0f
+                    }
+                    val upright = if (degrees == 0f) {
+                        raw
+                    } else {
+                        val m = Matrix().apply { postRotate(degrees) }
+                        Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true).also {
+                            if (it !== raw) raw.recycle()
+                        }
+                    }
+                    upright.asImageBitmap()
+                }.getOrNull()
+            }
         }
     }
 
@@ -291,7 +407,7 @@ fun CameraMeterScannerScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        if (!hasCameraPermission) {
+        if (!hasCameraPermission && !showPreviewControls && !flowState.isOcrProcessing && flowState.capturedImageUri == null) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -335,11 +451,30 @@ fun CameraMeterScannerScreen(
             return@Box
         }
 
-        if (!showPreviewControls) {
+        if (!showPreviewControls && !flowState.isOcrProcessing) {
             AndroidView(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(previewViewRef, boundCamera) {
+                        detectTapGestures { offset ->
+                            val pv = previewViewRef ?: return@detectTapGestures
+                            val cam = boundCamera ?: return@detectTapGestures
+                            focusTapOffset = offset
+                            val point = pv.meteringPointFactory.createPoint(offset.x, offset.y)
+                            val action = FocusMeteringAction.Builder(
+                                point,
+                                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                            )
+                                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                .build()
+                            cam.cameraControl.startFocusAndMetering(action)
+                        }
+                    },
                 factory = { ctx ->
-                    val previewView = PreviewView(ctx)
+                    val previewView = PreviewView(ctx).apply {
+                        scaleType = PreviewView.ScaleType.FILL_CENTER
+                    }
+                    previewViewRef = previewView
                     val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                     cameraProviderFuture.addListener({
                         val cameraProvider = cameraProviderFuture.get()
@@ -348,37 +483,190 @@ fun CameraMeterScannerScreen(
                         }
                         val capture = ImageCapture.Builder()
                             .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                            .setTargetRotation(previewView.display?.rotation ?: Surface.ROTATION_0)
                             .build()
                         imageCapture = capture
+
+                        val analysis = ImageAnalysis.Builder()
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .build()
+
+                        analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                            val now = System.currentTimeMillis()
+                            if (showPreviewControls ||
+                                flowState.isOcrProcessing ||
+                                now - lastLiveScanMs.get() < 750L ||
+                                !isLiveAnalyzing.compareAndSet(false, true)
+                            ) {
+                                imageProxy.close()
+                                return@setAnalyzer
+                            }
+                            lastLiveScanMs.set(now)
+
+                            val rotatedBitmap = runCatching {
+                                imageProxyToUprightBitmap(imageProxy)
+                            }.getOrNull()
+                            imageProxy.close()
+
+                            if (rotatedBitmap == null) {
+                                isLiveAnalyzing.set(false)
+                                return@setAnalyzer
+                            }
+
+                            coroutineScope.launch(Dispatchers.Default) {
+                                try {
+                                    onAnalyzeLiveFrame(rotatedBitmap).onSuccess { result ->
+                                        if (!result.bestCandidate.isNullOrBlank()) {
+                                            withContext(Dispatchers.Main) {
+                                                liveDetectedResult = result
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    if (!rotatedBitmap.isRecycled) {
+                                        rotatedBitmap.recycle()
+                                    }
+                                    isLiveAnalyzing.set(false)
+                                }
+                            }
+                        }
+
                         cameraProvider.unbindAll()
-                        val cam = cameraProvider.bindToLifecycle(
-                            lifecycleOwner,
-                            CameraSelector.DEFAULT_BACK_CAMERA,
-                            preview,
-                            capture
-                        )
+                        val cam = try {
+                            cameraProvider.bindToLifecycle(
+                                lifecycleOwner,
+                                CameraSelector.DEFAULT_BACK_CAMERA,
+                                preview,
+                                capture,
+                                analysis
+                            )
+                        } catch (_: IllegalArgumentException) {
+                            cameraProvider.bindToLifecycle(
+                                lifecycleOwner,
+                                CameraSelector.DEFAULT_BACK_CAMERA,
+                                preview,
+                                capture
+                            )
+                        }
                         boundCamera = cam
                         hasFlashUnit = cam.cameraInfo.hasFlashUnit()
+                        maxZoomRatio = cam.cameraInfo.zoomState.value?.maxZoomRatio ?: 1f
+                        if (zoomRatio > 1f) {
+                            cam.cameraControl.setZoomRatio(zoomRatio.coerceIn(1f, maxZoomRatio))
+                        }
+                        if (flashEnabled && hasFlashUnit) {
+                            cam.cameraControl.enableTorch(true)
+                        }
+
+                        previewView.post {
+                            if (previewView.width > 0 && previewView.height > 0) {
+                                val centerPoint = previewView.meteringPointFactory.createPoint(
+                                    previewView.width / 2f,
+                                    previewView.height / 2f
+                                )
+                                val initialFocus = FocusMeteringAction.Builder(
+                                    centerPoint,
+                                    FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                                ).build()
+                                cam.cameraControl.startFocusAndMetering(initialFocus)
+                            }
+                        }
                     }, ContextCompat.getMainExecutor(ctx))
                     previewView
                 }
             )
 
-            // Meter framing guide overlay
-            Box(
+            // Tap-to-focus visual ring
+            focusTapOffset?.let { tap ->
+                Box(
+                    modifier = Modifier
+                        .offset {
+                            IntOffset(
+                                (tap.x - 36f).roundToInt(),
+                                (tap.y - 36f).roundToInt()
+                            )
+                        }
+                        .size(72.dp)
+                        .border(2.dp, CrispWhite, CircleShape)
+                )
+            }
+
+            // Meter framing guide overlay + live scan indicator
+            Column(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .fillMaxWidth(0.84f)
-                    .height(150.dp)
-                    .border(2.5.dp, CrispWhite, RoundedCornerShape(18.dp))
+                    .fillMaxWidth(0.86f),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text(
-                    text = "Align digital meter display inside frame",
-                    color = CrispWhite,
-                    style = MaterialTheme.typography.labelLarge,
+                Box(
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 10.dp)
+                        .fillMaxWidth()
+                        .height(155.dp)
+                        .border(2.5.dp, CrispWhite, RoundedCornerShape(18.dp))
+                ) {
+                    Text(
+                        text = "Align LCD digits inside frame • Tap to focus",
+                        color = CrispWhite,
+                        style = MaterialTheme.typography.labelLarge,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                val liveBest = liveDetectedResult?.bestCandidate
+                if (!liveBest.isNullOrBlank()) {
+                    Surface(
+                        onClick = {
+                            val res = liveDetectedResult ?: return@Surface
+                            onUseLiveReading(liveBest, res.allCandidates, res.rawText)
+                        },
+                        shape = RoundedCornerShape(20.dp),
+                        color = BrandMaroon,
+                        border = BorderStroke(1.dp, CrispWhite)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = CrispWhite,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Detected: $liveBest kWh  •  Tap to Use",
+                                color = CrispWhite,
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                        }
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = Color.Black.copy(alpha = 0.6f)
+                    ) {
+                        Text(
+                            text = "Tip: Zoom 2x or turn on Flash if LCD is dim",
+                            color = CrispWhite,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
+        } else {
+            capturedPreviewBitmap?.let { bmp ->
+                Image(
+                    bitmap = bmp,
+                    contentDescription = "Captured meter photo",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
                 )
             }
         }
@@ -464,7 +752,7 @@ fun CameraMeterScannerScreen(
                         horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         CircularProgressIndicator(color = BrandMaroon, modifier = Modifier.size(28.dp))
-                        Text("Running ML Kit OCR on meter image...", style = MaterialTheme.typography.titleMedium)
+                        Text("Enhancing & scanning meter digits...", style = MaterialTheme.typography.titleMedium)
                     }
                 }
             } else if (showPreviewControls) {
@@ -479,15 +767,26 @@ fun CameraMeterScannerScreen(
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = flowState.ocrError
-                            ?: "Please review and confirm or correct the reading before saving.",
+                            ?: "Tap Review & Confirm to adjust or verify the reading before saving.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MutedTaupe
                     )
+                    if (flowState.ocrCandidates.size > 1) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Other numbers found: ${flowState.ocrCandidates.take(4).joinToString(" • ")}",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                            color = BrandMaroon
+                        )
+                    }
                     Spacer(modifier = Modifier.height(14.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         WhiteSecondaryPillButton(
                             text = "Retake",
-                            onClick = { showPreviewControls = false },
+                            onClick = {
+                                liveDetectedResult = null
+                                showPreviewControls = false
+                            },
                             modifier = Modifier.weight(1f),
                             icon = Icons.Rounded.Refresh
                         )
@@ -499,49 +798,96 @@ fun CameraMeterScannerScreen(
                     }
                 }
             } else {
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    WhiteSecondaryPillButton(
-                        text = "Manual",
-                        onClick = onSwitchToManual
-                    )
-
-                    Surface(
-                        onClick = {
-                            val capture = imageCapture ?: return@Surface
-                            val file = File(context.cacheDir, "meter_${System.currentTimeMillis()}.jpg")
-                            val outputOptions = ImageCapture.OutputFileOptions.Builder(file).build()
-                            capture.takePicture(
-                                outputOptions,
-                                ContextCompat.getMainExecutor(context),
-                                object : ImageCapture.OnImageSavedCallback {
-                                    override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                                        onImageCapturedForOcr(Uri.fromFile(file))
-                                    }
-
-                                    override fun onError(exception: ImageCaptureException) {
-                                        // Handled via manual fallback
-                                    }
+                    if (maxZoomRatio >= 1.5f) {
+                        val zoomSteps = listOf(1f, 1.5f, 2f, 3f).filter { it <= maxZoomRatio + 0.05f }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            zoomSteps.forEach { targetZoom ->
+                                val selected = kotlin.math.abs(zoomRatio - targetZoom) < 0.15f
+                                Surface(
+                                    onClick = {
+                                        val clamped = targetZoom.coerceIn(1f, maxZoomRatio)
+                                        zoomRatio = clamped
+                                        boundCamera?.cameraControl?.setZoomRatio(clamped)
+                                    },
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = if (selected) BrandMaroon else Color.Black.copy(alpha = 0.55f),
+                                    border = BorderStroke(1.dp, if (selected) CrispWhite else Color.White.copy(alpha = 0.4f))
+                                ) {
+                                    Text(
+                                        text = if (targetZoom % 1f == 0f) "${targetZoom.toInt()}x" else "${targetZoom}x",
+                                        color = CrispWhite,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                    )
                                 }
-                            )
-                        },
-                        shape = CircleShape,
-                        color = BrandMaroon,
-                        border = BorderStroke(4.dp, CrispWhite),
-                        modifier = Modifier.size(74.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(Icons.Rounded.CameraAlt, contentDescription = "Capture Meter", tint = CrispWhite, modifier = Modifier.size(30.dp))
+                            }
                         }
                     }
-                    Spacer(modifier = Modifier.width(68.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        WhiteSecondaryPillButton(
+                            text = "Manual",
+                            onClick = onSwitchToManual
+                        )
+
+                        Surface(
+                            onClick = {
+                                val capture = imageCapture ?: return@Surface
+                                val file = File(context.cacheDir, "meter_${System.currentTimeMillis()}.jpg")
+                                val outputOptions = ImageCapture.OutputFileOptions.Builder(file).build()
+                                capture.takePicture(
+                                    outputOptions,
+                                    ContextCompat.getMainExecutor(context),
+                                    object : ImageCapture.OnImageSavedCallback {
+                                        override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                                            onImageCapturedForOcr(Uri.fromFile(file), true)
+                                        }
+
+                                        override fun onError(exception: ImageCaptureException) {
+                                            // Handled via manual fallback
+                                        }
+                                    }
+                                )
+                            },
+                            shape = CircleShape,
+                            color = BrandMaroon,
+                            border = BorderStroke(4.dp, CrispWhite),
+                            modifier = Modifier.size(74.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(Icons.Rounded.CameraAlt, contentDescription = "Capture Meter", tint = CrispWhite, modifier = Modifier.size(30.dp))
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(68.dp))
+                    }
                 }
             }
         }
     }
+}
+
+private fun imageProxyToUprightBitmap(imageProxy: ImageProxy): Bitmap {
+    val bitmap = imageProxy.toBitmap()
+    val rotationDegrees = imageProxy.imageInfo.rotationDegrees
+    if (rotationDegrees == 0) return bitmap
+    val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+    val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    if (rotated !== bitmap) {
+        bitmap.recycle()
+    }
+    return rotated
 }
 
 @Composable
