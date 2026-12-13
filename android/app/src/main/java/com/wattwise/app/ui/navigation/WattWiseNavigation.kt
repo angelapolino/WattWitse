@@ -1,5 +1,9 @@
 package com.wattwise.app.ui.navigation
 
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -13,7 +17,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -97,25 +100,11 @@ fun WattWiseAppNavHost(
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val isLoggedIn by sessionVm.isLoggedIn.collectAsStateWithLifecycle()
+    val sessionLoggedInState by sessionVm.sessionLoggedInState.collectAsStateWithLifecycle()
     val authState by sessionVm.authState.collectAsStateWithLifecycle()
     val owner by sessionVm.owner.collectAsStateWithLifecycle()
     val boardingHouse by sessionVm.boardingHouse.collectAsStateWithLifecycle()
-
-    val rooms by managementVm.rooms.collectAsStateWithLifecycle()
-    val tenants by managementVm.tenants.collectAsStateWithLifecycle()
-    val bills by managementVm.bills.collectAsStateWithLifecycle()
-    val settings by managementVm.settings.collectAsStateWithLifecycle()
-    val rateHistory by managementVm.rateHistory.collectAsStateWithLifecycle()
-    val stats by managementVm.dashboardStats.collectAsStateWithLifecycle()
     val statusMessage by managementVm.statusMessage.collectAsStateWithLifecycle()
-
-    val readingFlowState by readingVm.state.collectAsStateWithLifecycle()
-
-    val chatMessages by assistantVm.messages.collectAsStateWithLifecycle()
-    val chatLoading by assistantVm.isLoading.collectAsStateWithLifecycle()
-    val chatOnline by assistantVm.isOnline.collectAsStateWithLifecycle()
-    val chatError by assistantVm.lastError.collectAsStateWithLifecycle()
 
     LaunchedEffect(statusMessage) {
         statusMessage?.let { msg ->
@@ -124,24 +113,48 @@ fun WattWiseAppNavHost(
         }
     }
 
+    if (sessionLoggedInState == null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(WarmAlabaster)
+        )
+        return
+    }
+
+    val isLoggedIn = sessionLoggedInState == true
+    val fixedStartDestination = remember {
+        if (isLoggedIn) Routes.DASHBOARD else Routes.WELCOME
+    }
+
     val navBackStackEntry by navController.currentBackStackEntryAsState()
-    val currentRoute = navBackStackEntry?.destination?.route ?: Routes.WELCOME
+    val currentRoute = navBackStackEntry?.destination?.route ?: fixedStartDestination
 
     LaunchedEffect(isLoggedIn, currentRoute) {
         if (isLoggedIn && currentRoute == Routes.WELCOME) {
             navController.navigate(Routes.DASHBOARD) {
-                popUpTo(Routes.WELCOME) { inclusive = true }
+                popUpTo(navController.graph.id) { inclusive = true }
+                launchSingleTop = true
             }
         }
     }
 
-    val bottomBarRoutes = setOf(
-        Routes.DASHBOARD,
-        Routes.READING_METHOD,
-        Routes.RATE_SETTINGS,
-        Routes.ASSISTANT,
-        Routes.BILLING_HISTORY
-    )
+    fun navigateSingleTop(route: String) {
+        if (navController.currentDestination?.route == route) return
+        navController.navigate(route) {
+            launchSingleTop = true
+        }
+    }
+
+    val bottomBarRoutes = remember {
+        setOf(
+            Routes.DASHBOARD,
+            Routes.READING_METHOD,
+            Routes.RATE_SETTINGS,
+            Routes.ASSISTANT,
+            Routes.BILLING_HISTORY
+        )
+    }
     val showBottomBar = isLoggedIn && currentRoute in bottomBarRoutes
 
     Scaffold(
@@ -152,10 +165,27 @@ fun WattWiseAppNavHost(
                 WattWiseBottomBar(
                     currentRoute = currentRoute,
                     onSelectTab = { tab ->
-                        navController.navigate(tab.route) {
-                            popUpTo(Routes.DASHBOARD) { saveState = true }
-                            launchSingleTop = true
-                            restoreState = true
+                        if (currentRoute == tab.route) return@WattWiseBottomBar
+                        if (tab == BottomNavTab.HOME) {
+                            val popped = navController.popBackStack(Routes.DASHBOARD, inclusive = false)
+                            if (!popped) {
+                                navController.navigate(Routes.DASHBOARD) {
+                                    popUpTo(navController.graph.id) { inclusive = true }
+                                    launchSingleTop = true
+                                }
+                            }
+                        } else {
+                            val poppedToDashboard = navController.popBackStack(Routes.DASHBOARD, inclusive = false)
+                            if (poppedToDashboard) {
+                                navController.navigate(tab.route) {
+                                    launchSingleTop = true
+                                }
+                            } else {
+                                navController.navigate(tab.route) {
+                                    popUpTo(navController.graph.id) { inclusive = true }
+                                    launchSingleTop = true
+                                }
+                            }
                         }
                     }
                 )
@@ -169,18 +199,22 @@ fun WattWiseAppNavHost(
         ) {
             NavHost(
                 navController = navController,
-                startDestination = if (isLoggedIn) Routes.DASHBOARD else Routes.WELCOME
+                startDestination = fixedStartDestination,
+                enterTransition = { fadeIn(animationSpec = tween(150)) },
+                exitTransition = { fadeOut(animationSpec = tween(120)) },
+                popEnterTransition = { fadeIn(animationSpec = tween(150)) },
+                popExitTransition = { fadeOut(animationSpec = tween(120)) }
             ) {
                 composable(Routes.WELCOME) {
                     WelcomeScreen(
                         hasExistingOwner = authState.hasExistingOwner,
                         onGetStarted = {
                             sessionVm.clearError()
-                            navController.navigate(Routes.OWNER_SETUP)
+                            navigateSingleTop(Routes.OWNER_SETUP)
                         },
                         onGoToLogin = {
                             sessionVm.clearError()
-                            navController.navigate(Routes.LOGIN)
+                            navigateSingleTop(Routes.LOGIN)
                         }
                     )
                 }
@@ -192,7 +226,8 @@ fun WattWiseAppNavHost(
                         onSubmit = { name, id, pass, house, addr, rate ->
                             sessionVm.setupAccount(name, id, pass, house, addr, rate) {
                                 navController.navigate(Routes.DASHBOARD) {
-                                    popUpTo(Routes.WELCOME) { inclusive = true }
+                                    popUpTo(navController.graph.id) { inclusive = true }
+                                    launchSingleTop = true
                                 }
                             }
                         }
@@ -207,35 +242,41 @@ fun WattWiseAppNavHost(
                         onLogin = { id, pass ->
                             sessionVm.login(id, pass) {
                                 navController.navigate(Routes.DASHBOARD) {
-                                    popUpTo(Routes.WELCOME) { inclusive = true }
+                                    popUpTo(navController.graph.id) { inclusive = true }
+                                    launchSingleTop = true
                                 }
                             }
                         },
                         onGoToSetup = {
                             sessionVm.clearError()
-                            navController.navigate(Routes.OWNER_SETUP)
+                            navigateSingleTop(Routes.OWNER_SETUP)
                         }
                     )
                 }
 
                 composable(Routes.DASHBOARD) {
+                    val stats by managementVm.dashboardStats.collectAsStateWithLifecycle()
+                    val bills by managementVm.bills.collectAsStateWithLifecycle()
                     DashboardScreen(
                         ownerName = owner?.fullName ?: "Owner",
                         boardingHouseName = boardingHouse?.name ?: "Boarding House Tenants",
                         stats = stats,
                         recentBills = bills,
-                        onOpenRooms = { navController.navigate(Routes.ROOM_LIST) },
-                        onOpenTenants = { navController.navigate(Routes.TENANT_LIST) },
-                        onOpenSettings = { navController.navigate(Routes.GENERAL_SETTINGS) },
-                        onManualEntry = { navController.navigate(Routes.READING_METHOD) },
-                        onScanMeter = { navController.navigate(Routes.READING_METHOD) },
-                        onOpenRates = { navController.navigate(Routes.RATE_SETTINGS) },
+                        onOpenRooms = { navigateSingleTop(Routes.ROOM_LIST) },
+                        onOpenTenants = { navigateSingleTop(Routes.TENANT_LIST) },
+                        onOpenSettings = { navigateSingleTop(Routes.GENERAL_SETTINGS) },
+                        onManualEntry = { navigateSingleTop(Routes.READING_METHOD) },
+                        onScanMeter = { navigateSingleTop(Routes.READING_METHOD) },
+                        onOpenRates = { navigateSingleTop(Routes.RATE_SETTINGS) },
                         onOpenBillDetails = { id -> navController.navigate(Routes.billDetails(id)) },
-                        onOpenAllBills = { navController.navigate(Routes.BILLING_HISTORY) }
+                        onOpenAllBills = { navigateSingleTop(Routes.BILLING_HISTORY) }
                     )
                 }
 
                 composable(Routes.ROOM_LIST) {
+                    val rooms by managementVm.rooms.collectAsStateWithLifecycle()
+                    val tenants by managementVm.tenants.collectAsStateWithLifecycle()
+                    val bills by managementVm.bills.collectAsStateWithLifecycle()
                     RoomManagementScreen(
                         rooms = rooms,
                         tenants = tenants,
@@ -252,6 +293,7 @@ fun WattWiseAppNavHost(
                     arguments = listOf(navArgument("roomId") { type = NavType.LongType })
                 ) { entry ->
                     val roomId = entry.arguments?.getLong("roomId") ?: 0L
+                    val rooms by managementVm.rooms.collectAsStateWithLifecycle()
                     val existing = rooms.firstOrNull { it.roomId == roomId }
                     AddEditRoomScreen(
                         existingRoom = existing,
@@ -270,6 +312,7 @@ fun WattWiseAppNavHost(
                     arguments = listOf(navArgument("roomId") { type = NavType.LongType })
                 ) { entry ->
                     val roomId = entry.arguments?.getLong("roomId") ?: 0L
+                    val tenants by managementVm.tenants.collectAsStateWithLifecycle()
                     val room by remember(roomId) { managementVm.observeRoom(roomId) }.collectAsStateWithLifecycle()
                     val roomReadings by remember(roomId) { managementVm.observeReadingsForRoom(roomId) }.collectAsStateWithLifecycle()
                     val roomBills by remember(roomId) { managementVm.observeBillsForRoom(roomId) }.collectAsStateWithLifecycle()
@@ -290,6 +333,9 @@ fun WattWiseAppNavHost(
                 }
 
                 composable(Routes.TENANT_LIST) {
+                    val tenants by managementVm.tenants.collectAsStateWithLifecycle()
+                    val rooms by managementVm.rooms.collectAsStateWithLifecycle()
+                    val bills by managementVm.bills.collectAsStateWithLifecycle()
                     TenantManagementScreen(
                         tenants = tenants,
                         rooms = rooms,
@@ -306,6 +352,8 @@ fun WattWiseAppNavHost(
                     arguments = listOf(navArgument("tenantId") { type = NavType.LongType })
                 ) { entry ->
                     val tenantId = entry.arguments?.getLong("tenantId") ?: 0L
+                    val tenants by managementVm.tenants.collectAsStateWithLifecycle()
+                    val rooms by managementVm.rooms.collectAsStateWithLifecycle()
                     val existing = tenants.firstOrNull { it.tenantId == tenantId }
                     val tenantBills by remember(tenantId) { managementVm.observeBillsForTenant(tenantId) }.collectAsStateWithLifecycle()
 
@@ -325,22 +373,30 @@ fun WattWiseAppNavHost(
                 }
 
                 composable(Routes.READING_METHOD) {
+                    val rooms by managementVm.rooms.collectAsStateWithLifecycle()
                     MeterReadingMethodScreen(
                         rooms = rooms,
                         selectedRoomId = null,
-                        onBack = { navController.popBackStack() },
+                        onBack = {
+                            if (!navController.popBackStack()) {
+                                navController.navigate(Routes.DASHBOARD) {
+                                    popUpTo(navController.graph.id) { inclusive = true }
+                                    launchSingleTop = true
+                                }
+                            }
+                        },
                         onAddRoom = { navController.navigate(Routes.roomEdit(0L)) },
                         onStartCameraScan = { room ->
                             readingVm.selectRoomAndMethod(room, CaptureMethod.OCR)
-                            navController.navigate(Routes.CAMERA_SCANNER)
+                            navigateSingleTop(Routes.CAMERA_SCANNER)
                         },
                         onUploadGalleryPhoto = { room, uri ->
                             readingVm.selectRoomAndProcessGalleryUri(room, uri)
-                            navController.navigate(Routes.CAMERA_SCANNER)
+                            navigateSingleTop(Routes.CAMERA_SCANNER)
                         },
                         onStartManualEntry = { room ->
                             readingVm.selectRoomAndMethod(room, CaptureMethod.MANUAL)
-                            navController.navigate(Routes.MANUAL_READING)
+                            navigateSingleTop(Routes.MANUAL_READING)
                         }
                     )
                 }
@@ -350,6 +406,7 @@ fun WattWiseAppNavHost(
                     arguments = listOf(navArgument("roomId") { type = NavType.LongType })
                 ) { entry ->
                     val roomId = entry.arguments?.getLong("roomId") ?: 0L
+                    val rooms by managementVm.rooms.collectAsStateWithLifecycle()
                     MeterReadingMethodScreen(
                         rooms = rooms,
                         selectedRoomId = roomId,
@@ -357,20 +414,21 @@ fun WattWiseAppNavHost(
                         onAddRoom = { navController.navigate(Routes.roomEdit(0L)) },
                         onStartCameraScan = { room ->
                             readingVm.selectRoomAndMethod(room, CaptureMethod.OCR)
-                            navController.navigate(Routes.CAMERA_SCANNER)
+                            navigateSingleTop(Routes.CAMERA_SCANNER)
                         },
                         onUploadGalleryPhoto = { room, uri ->
                             readingVm.selectRoomAndProcessGalleryUri(room, uri)
-                            navController.navigate(Routes.CAMERA_SCANNER)
+                            navigateSingleTop(Routes.CAMERA_SCANNER)
                         },
                         onStartManualEntry = { room ->
                             readingVm.selectRoomAndMethod(room, CaptureMethod.MANUAL)
-                            navController.navigate(Routes.MANUAL_READING)
+                            navigateSingleTop(Routes.MANUAL_READING)
                         }
                     )
                 }
 
                 composable(Routes.CAMERA_SCANNER) {
+                    val readingFlowState by readingVm.state.collectAsStateWithLifecycle()
                     CameraMeterScannerScreen(
                         flowState = readingFlowState,
                         onBack = { navController.popBackStack() },
@@ -380,15 +438,16 @@ fun WattWiseAppNavHost(
                         onAnalyzeLiveFrame = { bitmap -> readingVm.analyzeLiveScannerFrame(bitmap) },
                         onUseLiveReading = { reading, candidates, rawText ->
                             readingVm.applyLiveDetectedReading(reading, candidates, rawText)
-                            navController.navigate(Routes.READING_CONFIRMATION)
+                            navigateSingleTop(Routes.READING_CONFIRMATION)
                         },
                         onRescanWithAi = { readingVm.rescanCapturedImageWithAi() },
-                        onProceedToConfirm = { navController.navigate(Routes.READING_CONFIRMATION) },
-                        onSwitchToManual = { navController.navigate(Routes.MANUAL_READING) }
+                        onProceedToConfirm = { navigateSingleTop(Routes.READING_CONFIRMATION) },
+                        onSwitchToManual = { navigateSingleTop(Routes.MANUAL_READING) }
                     )
                 }
 
                 composable(Routes.MANUAL_READING) {
+                    val readingFlowState by readingVm.state.collectAsStateWithLifecycle()
                     ManualMeterReadingScreen(
                         flowState = readingFlowState,
                         onBack = { navController.popBackStack() },
@@ -402,13 +461,14 @@ fun WattWiseAppNavHost(
                         },
                         onContinueToConfirm = {
                             if (readingVm.validateAndPrepareConfirmation()) {
-                                navController.navigate(Routes.READING_CONFIRMATION)
+                                navigateSingleTop(Routes.READING_CONFIRMATION)
                             }
                         }
                     )
                 }
 
                 composable(Routes.READING_CONFIRMATION) {
+                    val readingFlowState by readingVm.state.collectAsStateWithLifecycle()
                     ReadingConfirmationScreen(
                         flowState = readingFlowState,
                         onBack = { navController.popBackStack() },
@@ -417,13 +477,14 @@ fun WattWiseAppNavHost(
                         },
                         onConfirmReading = {
                             if (readingVm.validateAndPrepareConfirmation()) {
-                                navController.navigate(Routes.BILL_BREAKDOWN)
+                                navigateSingleTop(Routes.BILL_BREAKDOWN)
                             }
                         }
                     )
                 }
 
                 composable(Routes.BILL_BREAKDOWN) {
+                    val readingFlowState by readingVm.state.collectAsStateWithLifecycle()
                     BillBreakdownScreen(
                         flowState = readingFlowState,
                         onBack = { navController.popBackStack() },
@@ -439,6 +500,7 @@ fun WattWiseAppNavHost(
                             readingVm.confirmAndSaveBill { billId ->
                                 navController.navigate(Routes.billDetails(billId)) {
                                     popUpTo(Routes.DASHBOARD)
+                                    launchSingleTop = true
                                 }
                             }
                         }
@@ -446,6 +508,7 @@ fun WattWiseAppNavHost(
                 }
 
                 composable(Routes.BILLING_HISTORY) {
+                    val bills by managementVm.bills.collectAsStateWithLifecycle()
                     BillingHistoryScreen(
                         bills = bills,
                         onBack = null,
@@ -528,6 +591,10 @@ fun WattWiseAppNavHost(
                 }
 
                 composable(Routes.ASSISTANT) {
+                    val chatMessages by assistantVm.messages.collectAsStateWithLifecycle()
+                    val chatLoading by assistantVm.isLoading.collectAsStateWithLifecycle()
+                    val chatOnline by assistantVm.isOnline.collectAsStateWithLifecycle()
+                    val chatError by assistantVm.lastError.collectAsStateWithLifecycle()
                     WattWiseAssistantScreen(
                         messages = chatMessages,
                         isLoading = chatLoading,
@@ -542,6 +609,8 @@ fun WattWiseAppNavHost(
                 }
 
                 composable(Routes.RATE_SETTINGS) {
+                    val settings by managementVm.settings.collectAsStateWithLifecycle()
+                    val rateHistory by managementVm.rateHistory.collectAsStateWithLifecycle()
                     ElectricityRateSettingsScreen(
                         settings = settings,
                         rateHistory = rateHistory,
@@ -557,14 +626,15 @@ fun WattWiseAppNavHost(
                         owner = owner,
                         house = boardingHouse,
                         onBack = { navController.popBackStack() },
-                        onOpenRates = { navController.navigate(Routes.RATE_SETTINGS) },
+                        onOpenRates = { navigateSingleTop(Routes.RATE_SETTINGS) },
                         onUpdateProfile = { name, houseName, addr, contact, cb ->
                             sessionVm.updateProfile(name, houseName, addr, contact, cb)
                         },
                         onLogout = {
                             sessionVm.logout {
                                 navController.navigate(Routes.WELCOME) {
-                                    popUpTo(0) { inclusive = true }
+                                    popUpTo(navController.graph.id) { inclusive = true }
+                                    launchSingleTop = true
                                 }
                             }
                         }

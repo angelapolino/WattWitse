@@ -68,8 +68,11 @@ class MainSessionViewModel(application: Application) : AndroidViewModel(applicat
     private val app = application as WattWiseApplication
     private val repo = app.repository
 
+    val sessionLoggedInState: StateFlow<Boolean?> = repo.isLoggedIn
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
     val isLoggedIn: StateFlow<Boolean> = repo.isLoggedIn
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val owner: StateFlow<OwnerEntity?> = repo.observeOwner()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)

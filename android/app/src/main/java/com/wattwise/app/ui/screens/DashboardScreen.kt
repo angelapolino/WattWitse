@@ -29,6 +29,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -72,7 +73,9 @@ fun DashboardScreen(
     onOpenBillDetails: (Long) -> Unit,
     onOpenAllBills: () -> Unit
 ) {
-    val currentMonthLabel = SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(Date())
+    val currentMonthLabel = remember {
+        SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(Date())
+    }
 
     Column(
         modifier = Modifier
