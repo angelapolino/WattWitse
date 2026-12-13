@@ -382,6 +382,7 @@ fun WattWiseAppNavHost(
                             readingVm.applyLiveDetectedReading(reading, candidates, rawText)
                             navController.navigate(Routes.READING_CONFIRMATION)
                         },
+                        onRescanWithAi = { readingVm.rescanCapturedImageWithAi() },
                         onProceedToConfirm = { navController.navigate(Routes.READING_CONFIRMATION) },
                         onSwitchToManual = { navController.navigate(Routes.MANUAL_READING) }
                     )

@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.wattwise.app.BuildConfig
 import com.wattwise.app.WattWiseApplication
 import com.wattwise.app.data.local.entity.AppSettingsEntity
 import com.wattwise.app.data.local.entity.BillEntity
@@ -487,28 +488,7 @@ class ReadingFlowViewModel(application: Application) : AndroidViewModel(applicat
                 )
             }
 
-            app.ocrProcessor.extractMeterReading(uri, focusOnCenterGuide = false)
-                .onSuccess { res ->
-                    _state.update {
-                        it.copy(
-                            isOcrProcessing = false,
-                            ocrCandidates = res.allCandidates,
-                            ocrRawText = res.rawText,
-                            currentReadingInput = res.bestCandidate ?: "",
-                            ocrError = if (res.bestCandidate == null) {
-                                "No clear digits detected in the uploaded photo. Try a closer photo or enter manually."
-                            } else null
-                        )
-                    }
-                }
-                .onFailure { err ->
-                    _state.update {
-                        it.copy(
-                            isOcrProcessing = false,
-                            ocrError = err.message ?: "OCR failed on uploaded image. Please enter manually."
-                        )
-                    }
-                }
+            runOcrWithOptionalAiAssist(uri = uri, focusOnCenterGuide = false)
         }
     }
 
@@ -522,25 +502,66 @@ class ReadingFlowViewModel(application: Application) : AndroidViewModel(applicat
                     captureMethod = CaptureMethod.OCR
                 )
             }
-            app.ocrProcessor.extractMeterReading(uri, focusOnCenterGuide = focusOnCenterGuide)
-                .onSuccess { res ->
-                    _state.update {
-                        it.copy(
+            runOcrWithOptionalAiAssist(uri = uri, focusOnCenterGuide = focusOnCenterGuide)
+        }
+    }
+
+    private suspend fun runOcrWithOptionalAiAssist(uri: Uri, focusOnCenterGuide: Boolean) {
+        val localResult = app.ocrProcessor.extractMeterReading(uri, focusOnCenterGuide = focusOnCenterGuide)
+        var best = localResult.getOrNull()?.bestCandidate
+        var candidates = localResult.getOrNull()?.allCandidates ?: emptyList()
+        val rawText = localResult.getOrNull()?.rawText
+
+        val canUseAiVision = app.networkChecker.isOnline() && BuildConfig.GEMINI_API_KEY.isNotBlank()
+        val shouldUseAiAssist = canUseAiVision && (!focusOnCenterGuide || best == null)
+
+        if (shouldUseAiAssist) {
+            app.geminiClient.readMeterDigitsFromUri(app, uri).onSuccess { aiReading ->
+                best = aiReading
+                candidates = (listOf(aiReading) + candidates).distinct().take(6)
+            }
+        }
+
+        val errorMsg = when {
+            best != null -> null
+            localResult.isFailure -> localResult.exceptionOrNull()?.message
+                ?: "OCR failed on image. Please retake or enter manually."
+            else -> "No clear big meter digits detected. Try zooming closer, using Flash, or entering manually."
+        }
+
+        _state.update {
+            it.copy(
+                isOcrProcessing = false,
+                ocrCandidates = candidates,
+                ocrRawText = rawText,
+                currentReadingInput = best ?: "",
+                ocrError = errorMsg
+            )
+        }
+    }
+
+    fun rescanCapturedImageWithAi() {
+        val uri = _state.value.capturedImageUri ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(isOcrProcessing = true, ocrError = null) }
+            app.geminiClient.readMeterDigitsFromUri(app, uri)
+                .onSuccess { aiReading ->
+                    _state.update { s ->
+                        val merged = (listOf(aiReading) + s.ocrCandidates).distinct().take(6)
+                        s.copy(
                             isOcrProcessing = false,
-                            ocrCandidates = res.allCandidates,
-                            ocrRawText = res.rawText,
-                            currentReadingInput = res.bestCandidate ?: "",
-                            ocrError = if (res.bestCandidate == null) {
-                                "No clear digits detected. Try zooming in closer, turning on the flashlight, or entering manually."
-                            } else null
+                            currentReadingInput = aiReading,
+                            ocrCandidates = merged,
+                            ocrError = null
                         )
                     }
+                    recomputePreview()
                 }
                 .onFailure { err ->
                     _state.update {
                         it.copy(
                             isOcrProcessing = false,
-                            ocrError = err.message ?: "OCR failed. Please retake or enter manually."
+                            ocrError = err.message ?: "Smart AI Scan could not read the image."
                         )
                     }
                 }

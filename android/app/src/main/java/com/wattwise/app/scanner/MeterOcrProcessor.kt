@@ -26,6 +26,15 @@ data class OcrExtractionResult(
     val rawText: String
 )
 
+private data class LineCandidateMatch(
+    val value: String,
+    val lineHeight: Int,
+    val hasDecimal: Boolean,
+    val hasKwhCue: Boolean,
+    val isSpecLine: Boolean,
+    val baseWeight: Int
+)
+
 class MeterOcrProcessor(private val context: Context) {
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
@@ -72,68 +81,94 @@ class MeterOcrProcessor(private val context: Context) {
 
         val tempBitmaps = mutableListOf<Bitmap>()
         try {
-            val passes = mutableListOf<Pair<Bitmap, Int>>()
+            val primaryPasses = mutableListOf<Pair<Bitmap, Int>>()
 
             if (focusOnCenterGuide && upright.width >= 120 && upright.height >= 120) {
                 val centerCrop = cropCenterGuide(upright).also { tempBitmaps.add(it) }
                 val upscaledCrop = upscaleIfSmall(centerCrop, targetMinWidth = 1080).also {
                     if (it !== centerCrop) tempBitmaps.add(it)
                 }
-                val enhancedCrop = enhanceContrastGrayscale(upscaledCrop, invert = false)
+                val enhancedCrop = enhanceContrastGrayscale(upscaledCrop, contrast = 2.1f, invert = false)
                     .also { tempBitmaps.add(it) }
-                passes.add(enhancedCrop to 22)
-                passes.add(upscaledCrop to 20)
+                primaryPasses.add(enhancedCrop to 24)
+                primaryPasses.add(upscaledCrop to 22)
 
                 if (!liveMode) {
-                    val invertedCrop = enhanceContrastGrayscale(upscaledCrop, invert = true)
+                    val strongThresholdCrop = enhanceContrastGrayscale(upscaledCrop, contrast = 3.0f, invert = false)
                         .also { tempBitmaps.add(it) }
-                    passes.add(invertedCrop to 18)
+                    val invertedCrop = enhanceContrastGrayscale(upscaledCrop, contrast = 2.2f, invert = true)
+                        .also { tempBitmaps.add(it) }
+                    primaryPasses.add(strongThresholdCrop to 22)
+                    primaryPasses.add(invertedCrop to 20)
                 }
-            }
-
-            if (!focusOnCenterGuide || !liveMode) {
-                val fullTarget = upscaleIfSmall(upright, targetMinWidth = 1280).also {
+            } else {
+                val fullTarget = upscaleIfSmall(upright, targetMinWidth = 1440).also {
                     if (it !== upright) tempBitmaps.add(it)
                 }
-                val enhancedFull = enhanceContrastGrayscale(fullTarget, invert = false)
+                val enhancedFull = enhanceContrastGrayscale(fullTarget, contrast = 2.2f, invert = false)
                     .also { tempBitmaps.add(it) }
-                val fullWeight = if (focusOnCenterGuide) 8 else 20
-                passes.add(enhancedFull to fullWeight)
-                passes.add(fullTarget to (fullWeight - 2))
+                val invertedFull = enhanceContrastGrayscale(fullTarget, contrast = 2.2f, invert = true)
+                    .also { tempBitmaps.add(it) }
+                primaryPasses.add(enhancedFull to 20)
+                primaryPasses.add(fullTarget to 18)
+                primaryPasses.add(invertedFull to 17)
 
-                if (!focusOnCenterGuide) {
-                    val invertedFull = enhanceContrastGrayscale(fullTarget, invert = true)
+                if (upright.width >= 240 && upright.height >= 240) {
+                    val centerCrop = cropCenterRegion(upright, 0.74f, 0.42f)
                         .also { tempBitmaps.add(it) }
-                    passes.add(invertedFull to (fullWeight - 3))
+                    val zoomedCrop = upscaleIfSmall(centerCrop, targetMinWidth = 1200)
+                        .also { if (it !== centerCrop) tempBitmaps.add(it) }
+                    val enhancedZoomed = enhanceContrastGrayscale(zoomedCrop, contrast = 2.3f, invert = false)
+                        .also { tempBitmaps.add(it) }
+                    primaryPasses.add(enhancedZoomed to 23)
 
-                    // Also inspect a zoomed center region for wide gallery shots of meters
-                    if (upright.width >= 300 && upright.height >= 300) {
-                        val centerCrop = cropCenterRegion(upright, 0.72f, 0.50f)
-                            .also { tempBitmaps.add(it) }
-                        val zoomedCrop = upscaleIfSmall(centerCrop, targetMinWidth = 1080)
-                            .also { if (it !== centerCrop) tempBitmaps.add(it) }
-                        val enhancedZoomed = enhanceContrastGrayscale(zoomedCrop, invert = false)
-                            .also { tempBitmaps.add(it) }
-                        passes.add(enhancedZoomed to 19)
-                    }
+                    // Many boarding house meters place the LCD screen in the upper-center above specs
+                    val upperCrop = cropOffsetRegion(
+                        source = upright,
+                        widthFraction = 0.74f,
+                        heightFraction = 0.38f,
+                        topFraction = 0.16f
+                    ).also { tempBitmaps.add(it) }
+                    val zoomedUpper = upscaleIfSmall(upperCrop, targetMinWidth = 1200)
+                        .also { if (it !== upperCrop) tempBitmaps.add(it) }
+                    val enhancedUpper = enhanceContrastGrayscale(zoomedUpper, contrast = 2.3f, invert = false)
+                        .also { tempBitmaps.add(it) }
+                    primaryPasses.add(enhancedUpper to 23)
                 }
             }
 
-            for ((bitmapPass, baseWeight) in passes) {
+            for ((bitmapPass, baseWeight) in primaryPasses) {
                 val visionText = recognizer.process(InputImage.fromBitmap(bitmapPass, 0)).await()
                 val textTrimmed = visionText.text.trim()
                 if (textTrimmed.isNotBlank()) {
                     rawSegments.add(textTrimmed)
-                    collectCandidates(visionText, baseWeight, candidateScores)
+                    collectLargestCandidates(visionText, baseWeight, candidateScores)
                 }
             }
 
-            // Fallback for sideways or EXIF-stripped uploaded photos when no numbers matched yet
+            // Only fall back to full image if center framing box captured no usable big numbers
+            if (focusOnCenterGuide && !liveMode && candidateScores.isEmpty()) {
+                val fullTarget = upscaleIfSmall(upright, targetMinWidth = 1280).also {
+                    if (it !== upright) tempBitmaps.add(it)
+                }
+                val enhancedFull = enhanceContrastGrayscale(fullTarget, contrast = 2.2f, invert = false)
+                    .also { tempBitmaps.add(it) }
+                for ((bitmapPass, weight) in listOf(enhancedFull to 12, fullTarget to 10)) {
+                    val visionText = recognizer.process(InputImage.fromBitmap(bitmapPass, 0)).await()
+                    val textTrimmed = visionText.text.trim()
+                    if (textTrimmed.isNotBlank()) {
+                        rawSegments.add(textTrimmed)
+                        collectLargestCandidates(visionText, weight, candidateScores)
+                    }
+                }
+            }
+
+            // Fallback for sideways or EXIF-stripped uploaded photos when no big numbers matched yet
             if (!liveMode && candidateScores.isEmpty()) {
                 val baseForRotate = upscaleIfSmall(upright, targetMinWidth = 1080).also {
                     if (it !== upright) tempBitmaps.add(it)
                 }
-                val enhancedBase = enhanceContrastGrayscale(baseForRotate, invert = false)
+                val enhancedBase = enhanceContrastGrayscale(baseForRotate, contrast = 2.2f, invert = false)
                     .also { tempBitmaps.add(it) }
                 for (angle in listOf(90f, 270f)) {
                     val rotated = rotateBitmap(enhancedBase, angle).also { tempBitmaps.add(it) }
@@ -141,7 +176,7 @@ class MeterOcrProcessor(private val context: Context) {
                     val textTrimmed = visionText.text.trim()
                     if (textTrimmed.isNotBlank()) {
                         rawSegments.add(textTrimmed)
-                        collectCandidates(visionText, 16, candidateScores)
+                        collectLargestCandidates(visionText, 16, candidateScores)
                     }
                     if (candidateScores.isNotEmpty()) break
                 }
@@ -164,26 +199,30 @@ class MeterOcrProcessor(private val context: Context) {
 
         return OcrExtractionResult(
             bestCandidate = sortedCandidates.firstOrNull(),
-            allCandidates = sortedCandidates.take(8),
+            allCandidates = sortedCandidates.take(6),
             rawText = rawSegments.firstOrNull() ?: ""
         )
     }
 
-    private fun collectCandidates(
+    private fun collectLargestCandidates(
         visionText: Text,
         baseWeight: Int,
         scores: MutableMap<String, Int>
     ) {
         val numberRegex = Regex("""(?<!\d)\d{1,7}(?:\.\d{1,2})?(?!\d)""")
-        val spacedDigitsRegex = Regex("""(?<!\d)(?:\d\s+){2,}\d(?:\.\d{1,2})?(?!\d)""")
+        val spacedDigitsRegex = Regex("""(?<!\d)(?:\d\s+){1,}\d(?:\s*\.\s*\d{1,2})?(?!\d)""")
         val dateOrTimeRegex = Regex("""\b\d{2,4}[-/:]\d{1,2}(?:[-/:]\d{1,4})?\b""")
+        val ampOrVoltRegex = Regex("""(?i)(?:\d+\s*\(\d+\)\s*a\b|\b\d+\s*[va]\b|\b\d+\s*hz\b)""")
         val commonSpecNumbers = setOf("220", "230", "240", "110", "50", "60", "1600", "3200", "6400")
+
+        val lineMatches = mutableListOf<LineCandidateMatch>()
 
         for (block in visionText.textBlocks) {
             for (line in block.lines) {
                 val rawLine = line.text.trim()
                 if (rawLine.isBlank()) continue
 
+                val lineHeight = line.boundingBox?.height() ?: 0
                 val lower = rawLine.lowercase()
                 val isSpecLine = lower.contains("imp/") ||
                     lower.contains("hz") ||
@@ -194,16 +233,27 @@ class MeterOcrProcessor(private val context: Context) {
                     lower.contains("serial") ||
                     lower.contains("s/n") ||
                     lower.contains("cl.") ||
+                    lower.contains("class") ||
                     lower.contains("iec") ||
+                    lower.contains("phase") ||
+                    lower.contains("wire") ||
+                    lower.contains("kvar") ||
+                    lower.contains("no.") ||
+                    ampOrVoltRegex.containsMatchIn(rawLine) ||
                     dateOrTimeRegex.containsMatchIn(rawLine)
 
                 val hasKwhCue = lower.contains("kwh") && !lower.contains("imp")
 
-                // Normalize decimal separators with spaces (e.g. "142 . 5" -> "142.5")
-                var prepared = rawLine
+                // First normalize isolated single-character LCD confusions before merging spaced digits
+                val preNormalizedTokens = rawLine
                     .replace("،", ".")
                     .replace("·", ".")
                     .replace("•", ".")
+                    .split(Regex("""\s+"""))
+                    .map { normalizeSingleLcdCharIfDigitContext(it, rawLine) }
+                    .joinToString(" ")
+
+                var prepared = preNormalizedTokens
                     .replace(Regex("""(?<=\d)\s*[.,]\s*(?=\d)"""), ".")
 
                 // Merge spaced single 7-segment LCD digits (e.g. "0 1 4 2.5" -> "0142.5")
@@ -221,24 +271,74 @@ class MeterOcrProcessor(private val context: Context) {
                     val intPart = cleaned.substringBefore(".")
                     val hasDecimal = cleaned.contains(".")
 
-                    // Ignore single-digit noise unless it has decimals or explicit kWh cue
                     if (intPart.length < 2 && !hasDecimal && !hasKwhCue) return@forEach
 
-                    var score = baseWeight
-                    if (hasKwhCue) score += 14
-                    if (hasDecimal) score += 10
-                    score += when (intPart.length) {
-                        in 3..6 -> 10
-                        2 -> 6
-                        else -> 2
-                    }
-                    if (isSpecLine) score -= 18
-                    if (!hasDecimal && !hasKwhCue && cleaned in commonSpecNumbers) score -= 14
-
-                    val previous = scores[cleaned]
-                    scores[cleaned] = if (previous == null) score else max(previous, score) + 6
+                    lineMatches.add(
+                        LineCandidateMatch(
+                            value = cleaned,
+                            lineHeight = lineHeight,
+                            hasDecimal = hasDecimal,
+                            hasKwhCue = hasKwhCue,
+                            isSpecLine = isSpecLine,
+                            baseWeight = baseWeight
+                        )
+                    )
                 }
             }
+        }
+
+        if (lineMatches.isEmpty()) return
+
+        // Measure the tallest non-spec numeric text in the image so small printed numbers get filtered out
+        val maxBigLineHeight = lineMatches
+            .filter { !it.isSpecLine && !(it.value in commonSpecNumbers && !it.hasDecimal && !it.hasKwhCue) }
+            .maxOfOrNull { it.lineHeight }
+            ?: lineMatches.maxOfOrNull { it.lineHeight }
+            ?: 0
+
+        for (item in lineMatches) {
+            // Strictly reject small printed numbers when significantly larger meter display digits exist
+            if (maxBigLineHeight >= 28 && item.lineHeight > 0 && item.lineHeight < (maxBigLineHeight * 0.52f)) {
+                continue
+            }
+
+            val intPart = item.value.substringBefore(".")
+            val heightRatio = if (maxBigLineHeight > 0 && item.lineHeight > 0) {
+                (item.lineHeight.toFloat() / maxBigLineHeight.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0.7f
+            }
+
+            var score = item.baseWeight + (heightRatio * 48f).roundToInt()
+            if (item.hasKwhCue) score += 12
+            if (item.hasDecimal) score += 10
+            score += when (intPart.length) {
+                in 3..6 -> 10
+                2 -> 5
+                else -> 1
+            }
+            if (item.isSpecLine) score -= 35
+            if (!item.hasDecimal && !item.hasKwhCue && item.value in commonSpecNumbers) score -= 25
+
+            if (score <= 0) continue
+
+            val previous = scores[item.value]
+            scores[item.value] = if (previous == null) score else max(previous, score) + 8
+        }
+    }
+
+    private fun normalizeSingleLcdCharIfDigitContext(token: String, fullLine: String): String {
+        if (token.length != 1) return token
+        val hasDigitsInLine = fullLine.any { it.isDigit() }
+        if (!hasDigitsInLine) return token
+        return when (token[0]) {
+            'O', 'o', 'D' -> "0"
+            'I', 'l', '|', '!' -> "1"
+            'Z', 'z' -> "2"
+            'S', 's' -> "5"
+            'G', 'b' -> "6"
+            'B' -> "8"
+            else -> token
         }
     }
 
@@ -291,13 +391,26 @@ class MeterOcrProcessor(private val context: Context) {
     }
 
     private fun cropCenterGuide(source: Bitmap): Bitmap =
-        cropCenterRegion(source, widthFraction = 0.88f, heightFraction = 0.34f)
+        cropCenterRegion(source, widthFraction = 0.85f, heightFraction = 0.24f)
 
     private fun cropCenterRegion(source: Bitmap, widthFraction: Float, heightFraction: Float): Bitmap {
         val cropWidth = (source.width * widthFraction).roundToInt().coerceIn(1, source.width)
         val cropHeight = (source.height * heightFraction).roundToInt().coerceIn(1, source.height)
         val left = ((source.width - cropWidth) / 2).coerceAtLeast(0)
         val top = ((source.height - cropHeight) / 2).coerceAtLeast(0)
+        return Bitmap.createBitmap(source, left, top, cropWidth, cropHeight)
+    }
+
+    private fun cropOffsetRegion(
+        source: Bitmap,
+        widthFraction: Float,
+        heightFraction: Float,
+        topFraction: Float
+    ): Bitmap {
+        val cropWidth = (source.width * widthFraction).roundToInt().coerceIn(1, source.width)
+        val cropHeight = (source.height * heightFraction).roundToInt().coerceIn(1, source.height)
+        val left = ((source.width - cropWidth) / 2).coerceAtLeast(0)
+        val top = (source.height * topFraction).roundToInt().coerceIn(0, (source.height - cropHeight).coerceAtLeast(0))
         return Bitmap.createBitmap(source, left, top, cropWidth, cropHeight)
     }
 
@@ -314,13 +427,16 @@ class MeterOcrProcessor(private val context: Context) {
         return Bitmap.createScaledBitmap(source, newW, newH, true)
     }
 
-    private fun enhanceContrastGrayscale(source: Bitmap, invert: Boolean): Bitmap {
+    private fun enhanceContrastGrayscale(
+        source: Bitmap,
+        contrast: Float = 2.1f,
+        invert: Boolean = false
+    ): Bitmap {
         val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
         val grayMatrix = ColorMatrix().apply { setSaturation(0f) }
-        val contrast = 2.0f
         val translate = (-0.5f * contrast + 0.5f) * 255f
         val contrastMatrix = ColorMatrix(
             floatArrayOf(

@@ -50,6 +50,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Edit
@@ -127,6 +128,7 @@ import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
@@ -292,6 +294,7 @@ fun CameraMeterScannerScreen(
     onImageCapturedForOcr: (Uri, Boolean) -> Unit,
     onAnalyzeLiveFrame: suspend (Bitmap) -> Result<OcrExtractionResult>,
     onUseLiveReading: (String, List<String>, String?) -> Unit,
+    onRescanWithAi: () -> Unit,
     onProceedToConfirm: () -> Unit,
     onSwitchToManual: () -> Unit
 ) {
@@ -343,6 +346,7 @@ fun CameraMeterScannerScreen(
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val isLiveAnalyzing = remember { AtomicBoolean(false) }
     val lastLiveScanMs = remember { AtomicLong(0L) }
+    val missedLiveFrames = remember { AtomicInteger(0) }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -517,8 +521,13 @@ fun CameraMeterScannerScreen(
                                 try {
                                     onAnalyzeLiveFrame(rotatedBitmap).onSuccess { result ->
                                         if (!result.bestCandidate.isNullOrBlank()) {
+                                            missedLiveFrames.set(0)
                                             withContext(Dispatchers.Main) {
                                                 liveDetectedResult = result
+                                            }
+                                        } else if (missedLiveFrames.incrementAndGet() >= 3) {
+                                            withContext(Dispatchers.Main) {
+                                                liveDetectedResult = null
                                             }
                                         }
                                     }
@@ -591,72 +600,101 @@ fun CameraMeterScannerScreen(
                 )
             }
 
-            // Meter framing guide overlay + live scan indicator
-            Column(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .fillMaxWidth(0.86f),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
+            // Semi-transparent mask outside the clear meter reading window
+            Column(modifier = Modifier.fillMaxSize()) {
                 Box(
                     modifier = Modifier
+                        .weight(1f)
                         .fillMaxWidth()
-                        .height(155.dp)
-                        .border(2.5.dp, CrispWhite, RoundedCornerShape(18.dp))
+                        .background(Color.Black.copy(alpha = 0.45f))
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(145.dp)
                 ) {
-                    Text(
-                        text = "Align LCD digits inside frame • Tap to focus",
-                        color = CrispWhite,
-                        style = MaterialTheme.typography.labelLarge,
-                        textAlign = TextAlign.Center,
+                    Box(
                         modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                            .weight(0.075f)
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.45f))
                     )
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                val liveBest = liveDetectedResult?.bestCandidate
-                if (!liveBest.isNullOrBlank()) {
-                    Surface(
-                        onClick = {
-                            val res = liveDetectedResult ?: return@Surface
-                            onUseLiveReading(liveBest, res.allCandidates, res.rawText)
-                        },
-                        shape = RoundedCornerShape(20.dp),
-                        color = BrandMaroon,
-                        border = BorderStroke(1.dp, CrispWhite)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CheckCircle,
-                                contentDescription = null,
-                                tint = CrispWhite,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = "Detected: $liveBest kWh  •  Tap to Use",
-                                color = CrispWhite,
-                                style = MaterialTheme.typography.labelLarge
-                            )
-                        }
-                    }
-                } else {
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = Color.Black.copy(alpha = 0.6f)
+                    Box(
+                        modifier = Modifier
+                            .weight(0.85f)
+                            .fillMaxSize()
+                            .border(2.5.dp, CrispWhite, RoundedCornerShape(18.dp))
                     ) {
                         Text(
-                            text = "Tip: Zoom 2x or turn on Flash if LCD is dim",
+                            text = "Put ONLY the big kWh numbers inside this box",
                             color = CrispWhite,
-                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                            style = MaterialTheme.typography.labelLarge,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
                         )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(0.075f)
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.45f))
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .background(Color.Black.copy(alpha = 0.45f)),
+                    contentAlignment = Alignment.TopCenter
+                ) {
+                    Column(
+                        modifier = Modifier.padding(top = 14.dp, start = 20.dp, end = 20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        val liveBest = liveDetectedResult?.bestCandidate
+                        if (!liveBest.isNullOrBlank()) {
+                            Surface(
+                                onClick = {
+                                    val res = liveDetectedResult ?: return@Surface
+                                    onUseLiveReading(liveBest, res.allCandidates, res.rawText)
+                                },
+                                shape = RoundedCornerShape(20.dp),
+                                color = BrandMaroon,
+                                border = BorderStroke(1.dp, CrispWhite)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = null,
+                                        tint = CrispWhite,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "Detected: $liveBest kWh  •  Tap to Use",
+                                        color = CrispWhite,
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                }
+                            }
+                        } else {
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = Color.Black.copy(alpha = 0.65f)
+                            ) {
+                                Text(
+                                    text = "Tap the numbers to focus • Zoom 2x if needed",
+                                    color = CrispWhite,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.sp),
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -665,8 +703,10 @@ fun CameraMeterScannerScreen(
                 Image(
                     bitmap = bmp,
                     contentDescription = "Captured meter photo",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = 180.dp)
                 )
             }
         }
@@ -779,7 +819,14 @@ fun CameraMeterScannerScreen(
                             color = BrandMaroon
                         )
                     }
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
+                    WhiteSecondaryPillButton(
+                        text = "Smart AI Read (Online)",
+                        onClick = onRescanWithAi,
+                        modifier = Modifier.fillMaxWidth(),
+                        icon = Icons.Rounded.AutoAwesome
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         WhiteSecondaryPillButton(
                             text = "Retake",
